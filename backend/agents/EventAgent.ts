@@ -104,7 +104,7 @@ async function create(input: AgentInput): Promise<AgentResult> {
   };
 }
 
-async function locate(input: AgentInput, verb: { en: string; fr: string }): Promise<{ target?: Candidate; result?: AgentResult }> {
+async function locate(input: AgentInput, verb: { en: string; fr: string }): Promise<{ target?: Candidate; via?: string; result?: AgentResult }> {
   const { lang } = input;
   const all = candidates(input);
   const resolution = resolveTarget({
@@ -114,7 +114,7 @@ async function locate(input: AgentInput, verb: { en: string; fr: string }): Prom
     lastRefId: input.ctx.state.last_refs.event?.id,
     pending: input.pending
   });
-  if (resolution.status === 'found') return { target: resolution.candidate };
+  if (resolution.status === 'found') return { target: resolution.candidate, via: resolution.via };
   if (resolution.status === 'ambiguous') {
     const question = L(lang, `Which event should I ${verb.en}?`, `Quel événement dois-je ${verb.fr} ?`) + '\n' + optionList(resolution.options);
     return { result: clarification(AGENT, input, { missing: ['target'], question, options: toOptions(resolution.options) }) };
@@ -192,6 +192,16 @@ async function remove(input: AgentInput): Promise<AgentResult> {
   const located = await locate(input, { en: 'delete', fr: 'supprimer' });
   if (!located.target) return located.result!;
   const target = located.target;
+
+  // Same rule as for reminders: an inferred target is named and confirmed before deletion.
+  if ((located.via === 'last' || located.via === 'only') && !input.pending) {
+    return clarification(AGENT, input, {
+      kind: 'confirmation', missing: [], targetId: target.id,
+      question: L(lang,
+        `Delete the event "${target.title}" (${when(target.date!, target.time, input)})?`,
+        `Supprimer l'événement « ${target.title} » (${when(target.date!, target.time, input)}) ?`)
+    });
+  }
 
   const result = await input.tools.execute('delete_event', { id: target.id }, input.toolCtx);
   if (!result.ok) {

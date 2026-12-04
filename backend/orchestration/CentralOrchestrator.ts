@@ -5,7 +5,7 @@ import { ModelRouter } from './ModelRouter.js';
 import { agentRegistry } from './AgentRegistry.js';
 import {
   ActionRequest, AgentName, AgentResult, INTENT_TO_AGENT, IntentEntities, IntentName, IntentResult,
-  LegacyActionResult, MUTATING_INTENTS, PendingAction, TurnInput, TurnResult
+  LegacyActionResult, PendingAction, TurnInput, TurnResult
 } from './types.js';
 import { RequestTrace, TurnDecision } from '../observability/RequestTrace.js';
 import { createToolRegistry, ToolRegistry, ToolContext } from '../tools/index.js';
@@ -24,7 +24,8 @@ import { eventAgent } from '../agents/EventAgent.js';
 import { vaultAgent } from '../agents/VaultAgent.js';
 import { studyTrackingAgent } from '../agents/StudyTrackingAgent.js';
 import { AgentInput, L, mergeEntities, when } from '../agents/shared.js';
-import { hasExplicitRequestMarker, isAffirmation, isNegation } from '../agents/intentHeuristics.js';
+import { detectOfferInReply, isAffirmation, isNegation, startsWithAffirmation } from '../agents/intentHeuristics.js';
+import { authorizeAction } from './ActionPolicy.js';
 import { TemplateLang, templateLang } from '../agents/language.js';
 
 /**
@@ -195,24 +196,6 @@ export class CentralOrchestrator {
     return next;
   }
 
-  /** Decides whether an operation may run. Reads always may; writes need an explicit request. */
-  private gate(action: ActionRequest, classification: IntentResult, text: string, continuing: boolean): { decision: GateDecision; reason?: string } {
-    if (!MUTATING_INTENTS.has(action.intent)) return { decision: 'not_applicable' };
-    if (!action.explicit) return { decision: 'blocked_not_explicit', reason: 'gate:classifier_reported_no_explicit_request' };
-
-    if (classification.source === 'model' && !continuing) {
-      const language = classification.language;
-      const covered = language.startsWith('en') || language.startsWith('fr');
-      // Independent check on the model's judgement: the message itself must read as a request.
-      if (covered && !hasExplicitRequestMarker(text)) {
-        return { decision: 'blocked_not_explicit', reason: 'veto:no_request_marker_in_message' };
-      }
-      if (classification.confidence < getAIConfig().intent.actionConfidenceThreshold) {
-        return { decision: 'blocked_low_confidence', reason: 'gate:confidence_below_threshold' };
-      }
-    }
-    return { decision: 'authorized' };
-  }
 
   private describeOffer(action: ActionRequest, ctx: TurnContext, lang: TemplateLang): { description: string; question: string } {
     const e = action.entities;
@@ -310,6 +293,16 @@ export class CentralOrchestrator {
       let continuing = false;
       let reply: { text: string } | null = null;
 
+      // An offer Xena made in its previous reply is open for this one message only.
+      const openOffer = state.open_question?.type === 'offer' && state.open_question.turn === (state.turn_count || 0)
+        ? state.open_question
+        : null;
+      if (!openOffer) state.open_question = null;
+      // "Yes", or "yes, but…": the student accepts what Xena offered — either in its previous
+      // reply or as a stored offer/confirmation — possibly adding or changing details.
+      const pendingOfferOpen = pendingAtStart !== null && pendingAtStart.kind !== 'clarification';
+      const acceptedOffer = startsWithAffirmation(text) && (Boolean(openOffer) || pendingOfferOpen);
+
       // ---- Fast path 1: authoritative identity / capability answers ---------------------
       const identity = classifyIdentityOrCapability(text, ctx.historyMessages.slice(-6));
       if (identity.isMatch) {
@@ -357,7 +350,16 @@ export class CentralOrchestrator {
         let entities: IntentEntities = classification.entities;
         let explicit = classification.explicitActionRequested;
 
-        if (pendingAtStart && classification.continuesPending) {
+        if (pendingAtStart && pendingOfferOpen && acceptedOffer &&
+            (classification.intent === pendingAtStart.intent || CONVERSATIONAL.has(classification.intent) || classification.continuesPending)) {
+          // "Yes, but at 7 instead": the stored offer is accepted with adjustments.
+          continuing = true;
+          consumedPending = true;
+          intent = pendingAtStart.intent;
+          entities = mergeEntities(pendingAtStart.entities, classification.entities);
+          explicit = true;
+          reasons.push('pending:offer_accepted_with_changes');
+        } else if (pendingAtStart && classification.continuesPending) {
           // The message answers Xena's question: fold the new details into the open request.
           continuing = true;
           consumedPending = true;
@@ -376,7 +378,10 @@ export class CentralOrchestrator {
           reasons.push('pending:offer_lapsed');
         }
         primary = { intent, explicit, entities };
+        if (acceptedOffer) reasons.push('context:reply_to_offer_made_in_conversation');
       }
+      // Whatever the student answered, the conversational offer is now spent.
+      state.open_question = null;
 
       // ---- Authorization + delegation -----------------------------------------------------
       const lang: TemplateLang = templateLang(classification.language || state.language);
@@ -394,9 +399,9 @@ export class CentralOrchestrator {
 
         for (let index = 0; index < actions.length; index++) {
           const action = actions[index];
-          const verdict = this.gate(action, classification, text, continuing);
+          const verdict = authorizeAction({ action, classification, text, continuing, acceptedOffer });
           if (index === 0) gateDecision = verdict.decision;
-          if (verdict.reason) reasons.push(verdict.reason);
+          reasons.push(verdict.rule);
 
           if (verdict.decision === 'blocked_not_explicit' || verdict.decision === 'blocked_low_confidence') {
             // Nothing runs. Xena asks; the request waits as a pending offer.
@@ -482,6 +487,10 @@ export class CentralOrchestrator {
           replyText = answer.text;
           if (answer.degraded) status = 'degraded';
           if (answer.task) reasons.push(`route:${answer.task}`);
+          // If Xena just offered to do something, the student's next message is read as a
+          // reply to that offer (and only the next one).
+          const offered = answer.usedModel ? detectOfferInReply(replyText) : null;
+          if (offered) state.open_question = { type: 'offer', text: offered, turn: state.turn_count };
         }
       } else if (results.length === 1 && results[0].outcome === 'offered' && offer && gateDecision === 'blocked_not_explicit' && wantsReply) {
         // Xena noticed something it could do but was not asked: answer naturally, then ask.

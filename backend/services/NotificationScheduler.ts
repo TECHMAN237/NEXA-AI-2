@@ -81,6 +81,11 @@ interface DesiredNotification {
   fire_at: string;
   title: string;
   body: string;
+  /**
+   * False when the moment has already passed: such a notification is not worth creating,
+   * but a row that already exists for it stays valid (it may be due and awaiting delivery).
+   */
+  creatable: boolean;
 }
 
 function reminderIsSchedulable(reminder: Reminder): boolean {
@@ -108,15 +113,16 @@ function desiredForReminder(reminder: Reminder, timezone: string, now: number): 
   const desired: DesiredNotification[] = [];
   for (const offset of offsets) {
     const fireAt = base.getTime() - offset * 60000;
-    // An advance notice whose moment has already passed is pointless; the reminder itself still fires.
-    if (offset > 0 && fireAt <= now) continue;
     desired.push({
       offset_minutes: offset,
       fire_at: new Date(fireAt).toISOString(),
       title: offset === 0 ? `Reminder: ${reminder.title}` : `In ${describeOffset(offset)}: ${reminder.title}`,
       body: offset === 0
         ? (reminder.description || `It is time: ${reminder.title}.`)
-        : `Coming up at ${reminder.time} on ${reminder.date}.`
+        : `Coming up at ${reminder.time} on ${reminder.date}.`,
+      // An advance notice whose moment has already passed is pointless to create;
+      // the reminder itself (offset 0) is always scheduled.
+      creatable: offset === 0 || fireAt > now
     });
   }
   return desired;
@@ -140,12 +146,13 @@ function desiredForEvent(event: Event, timezone: string, now: number): DesiredNo
   const desired: DesiredNotification[] = [];
   for (const offset of offsets) {
     const fireAt = base.instant.getTime() - offset * 60000;
-    if (fireAt <= now) continue; // never notify about a moment that is already behind us
     desired.push({
       offset_minutes: offset,
       fire_at: new Date(fireAt).toISOString(),
       title: offset === 0 ? `Today: ${event.title}` : `In ${describeOffset(offset)}: ${event.title}`,
-      body: `${event.title} — ${when}${where}`
+      body: `${event.title} — ${when}${where}`,
+      // Never create a notice for a moment that is already behind us.
+      creatable: fireAt > now
     });
   }
   return desired;
@@ -175,17 +182,29 @@ function reconcile(
     }
 
     let added = 0;
-    const existingKeys = new Set(mine.map(r => r.dedupe_key));
     for (const [key, item] of desiredKeys) {
-      if (existingKeys.has(key)) {
-        // Same record, same offset, same instant: keep the row, refresh its wording only.
-        const row = mine.find(r => r.dedupe_key === key)!;
+      const row = mine.find(r => r.dedupe_key === key);
+      if (row) {
+        // Same record, same offset, same instant: one row, whatever happens.
         if (row.status === 'pending') {
           row.title = item.title;
           row.body = item.body;
+        } else if (row.status === 'cancelled' && item.creatable) {
+          // The record is live again with the same schedule (e.g. a paused reminder was
+          // re-activated): the cancelled row comes back instead of a duplicate being added.
+          row.status = 'pending';
+          row.title = item.title;
+          row.body = item.body;
+          row.attempts = 0;
+          delete row.cancelled_reason;
+          delete row.next_attempt_at;
+          delete row.last_error;
+          added++;
         }
+        // Delivered, failed or missed rows are final: never re-sent.
         continue;
       }
+      if (!item.creatable) continue;
       rows.push({
         id: newId(),
         user_id: userId,

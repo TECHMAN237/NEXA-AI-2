@@ -128,6 +128,9 @@ export const IntentClassificationSchema = z.object({
     explicit_action_requested: z.boolean(),
     entities: IntentEntitiesSchema
   })).describe('Further independent operations requested in the same message (max 3). Usually [].'),
+  topic: z.string().describe('2-5 words naming what the conversation is about right now, e.g. "exam preparation". "" for small talk.'),
+  topic_shift: z.enum(['continue', 'new', 'return']).describe('"continue" = same topic as before; "new" = the student changed subject; "return" = the student goes back to an earlier topic.'),
+  salient_entities: z.array(z.string()).describe('Up to 5 specific things the discussion now revolves around (a subject code, an event name, a person). Usually short. [] if none.'),
   reasoning_summary: z.string().describe('One sentence. No private data.')
 });
 
@@ -154,6 +157,8 @@ export interface IntentEntities {
   timeExpression?: string;
   /** Set when the student gave an hour without AM/PM that cannot be resolved ("at 3"). */
   ambiguousHour?: number;
+  /** A part of the day given without a clock time ("tomorrow morning"). Settles a later "at 9". */
+  dayPart?: 'morning' | 'afternoon' | 'evening' | 'night';
   location?: string;
   description?: string;
   content?: string;
@@ -191,6 +196,10 @@ export interface IntentResult {
   additionalActions: ActionRequest[];
   reasoningSummary: string;
   source: 'model' | 'heuristic' | 'state' | 'fast_path';
+  /** Short label of the current discussion topic, when one could be determined. */
+  topic?: string;
+  topicShift?: 'continue' | 'new' | 'return';
+  salientEntities?: string[];
 }
 
 // ---------------------------------------------------------------------------------------
@@ -218,6 +227,40 @@ export interface PendingAction {
   expiresAt: string;
 }
 
+/**
+ * One thread of discussion inside a conversation ("exam preparation", "RAM vs ROM").
+ * A conversation can hold several: the student may digress and come back. A suspended
+ * thread keeps its unanswered question and a few notes so it can be resumed exactly.
+ */
+export interface TopicThread {
+  id: string;
+  label: string;
+  status: 'active' | 'suspended';
+  startedTurn: number;
+  lastTurn: number;
+  /** The clarification that was open on this topic when the student moved away from it. */
+  pending?: PendingAction | null;
+  /** Short verbatim statements by the student on this topic (most recent last). */
+  notes: string[];
+}
+
+/** Something the conversation is currently about (a subject code, a named record, a date…). */
+export interface FocusEntity {
+  value: string;
+  kind: 'subject' | 'record' | 'date' | 'thing';
+  turn: number;
+}
+
+/**
+ * A question Xena itself asked in conversation (not through a pending action). When it was
+ * an offer to do something, the student's next message is read in that light.
+ */
+export interface OpenQuestion {
+  type: 'offer' | 'question';
+  text: string;
+  turn: number;
+}
+
 export interface ConversationState {
   conversation_id: string;
   user_id: string;
@@ -227,6 +270,11 @@ export interface ConversationState {
   language?: string;
   turn_count: number;
   updated_at: string;
+  /** Discussion threads, most recently used last. Optional for rows written before this existed. */
+  topics?: TopicThread[];
+  /** Entities the discussion currently revolves around, most recent last. */
+  focus?: FocusEntity[];
+  open_question?: OpenQuestion | null;
 }
 
 // ---------------------------------------------------------------------------------------

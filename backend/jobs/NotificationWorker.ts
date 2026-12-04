@@ -120,7 +120,11 @@ export class NotificationWorker {
     // Far too late to be useful (e.g. the server was down overnight): record it as missed
     // rather than surprising the student with a stale alert.
     if (latenessMs > config.maxLatenessMinutes * 60 * 1000) {
-      if (row.source_type === 'reminder' && row.offset_minutes === 0) this.markReminderFired(row, true);
+      if (row.source_type === 'reminder' && row.offset_minutes === 0) {
+        // Recently missed reminders are noted in the activity feed; long-dead ones (e.g. old
+        // records picked up the first time this engine runs) are closed quietly.
+        this.markReminderFired(row, latenessMs <= 24 * 60 * 60 * 1000 ? 'note_missed' : 'quiet');
+      }
       this.settle(row.id, { status: 'missed', delivered_via: 'none', lease_until: undefined });
       this.log(row, 'missed', 'none', latenessMs);
       return 'missed';
@@ -170,7 +174,7 @@ export class NotificationWorker {
         // The student's open app normally raises the full-screen alert and marks the
         // reminder as fired during the grace period. If it did, there is nothing to add.
         if (reminder.status === 'triggered') return 'client';
-        this.markReminderFired(row, false);
+        this.markReminderFired(row, 'fired');
       }
     } else {
       const event = (dbService.getDb().events || []).find(e => e.id === row.source_id && e.user_id === row.user_id);
@@ -189,9 +193,9 @@ export class NotificationWorker {
     return 'in_app';
   }
 
-  private markReminderFired(row: ScheduledNotification, silent: boolean): void {
+  private markReminderFired(row: ScheduledNotification, mode: 'fired' | 'note_missed' | 'quiet'): void {
     const updated = dbService.updateReminder(row.user_id, row.source_id, { status: 'triggered' });
-    if (updated && silent) {
+    if (updated && mode === 'note_missed') {
       dbService.createNotificationHistory(row.user_id, {
         type: 'REMINDER',
         title: `Missed reminder: "${updated.title}"`,

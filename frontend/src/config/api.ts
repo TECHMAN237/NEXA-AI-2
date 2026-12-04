@@ -42,6 +42,37 @@ export function getApiUrl(endpoint: string): string {
 }
 
 /**
+ * The device's IANA timezone (e.g. "Africa/Douala"). Sent with chat turns so "tomorrow" and
+ * "6 PM" are resolved in the student's own time, wherever the server runs.
+ */
+export function getClientTimezone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A unique id for one user turn. The same id is sent again when a turn is retried (for
+ * example when the streaming request fails and the plain endpoint is used instead), so the
+ * backend answers from the first execution instead of running the turn twice.
+ */
+export function newClientTurnId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch { /* fall through */ }
+  return `turn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Hints attached to every chat request body. */
+export function chatTurnHints(clientTurnId?: string): { timezone?: string; clientTurnId: string } {
+  return { timezone: getClientTimezone(), clientTurnId: clientTurnId || newClientTurnId() };
+}
+
+/**
  * Resilient fetch wrapper that applies API base URL, common headers, and automatic
  * retry on transient network errors (e.g., 'Failed to fetch' during server restarts).
  */

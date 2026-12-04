@@ -125,6 +125,9 @@ export function classification(partial: Partial<Omit<RawIntentClassification, 'e
     language: 'en',
     complexity: 'simple',
     additional_actions: [],
+    topic: '',
+    topic_shift: 'continue',
+    salient_entities: [],
     reasoning_summary: 'scripted',
     ...rest,
     entities: entities(e)

@@ -7,7 +7,7 @@ import { SpeechService } from '../services/SpeechService.js';
 import { GEMINI_VOICE_PROFILES } from '../utils/voiceUtils.js';
 import { VoicePerformanceTracker } from '../utils/VoicePerformanceTracker.js';
 import MarkdownRenderer from './MarkdownRenderer.js';
-import { getApiUrl } from '../config/api.js';
+import { getApiUrl, getClientTimezone } from '../config/api.js';
 
 interface LiveVoiceModalProps {
   isOpen: boolean;
@@ -285,7 +285,7 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
       const res = await fetch(getApiUrl('/api/chat/live/stream'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: userText, type: 'voice', voiceName: selectedVoice, turnId }),
+        body: JSON.stringify({ text: userText, type: 'voice', voiceName: selectedVoice, turnId, timezone: getClientTimezone() }),
         signal: abortController.signal
       });
 

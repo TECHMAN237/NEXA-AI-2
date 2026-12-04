@@ -11,7 +11,9 @@ import { extractExplicitDateFromText } from '../utils/reminderParser.js';
 import { extractTimeFromText } from '../utils/timeUtils.js';
 import { isClockTime, isIsoDate, ZonedNow } from '../utils/timezone.js';
 import { detectLanguage } from './language.js';
-import { extractContinuationEntities, heuristicClassify, mayNeedClassification } from './intentHeuristics.js';
+import {
+  detectDayPart, extractContinuationEntities, heuristicClassify, mayNeedClassification, spokenTimeToDigits
+} from './intentHeuristics.js';
 
 const INTENT_SYSTEM_PROMPT = `You are the Intent Detection Agent of Xena, an AI companion for students. You do not talk to the student. You read the student's CURRENT MESSAGE in its conversational context and return one JSON classification.
 
@@ -37,6 +39,9 @@ Mentioning an activity, a date, a time or a deadline is NOT a request. A record 
 Set explicit_action_requested=true only for a direct request or instruction, or for a clear "yes" to an offer shown in CONVERSATION STATE. When unsure, set it to false.
 
 USING CONTEXT
+- Read the current message as part of the conversation, never in isolation. A short reply ("CSC305", "not very prepared", "the first one", "start with mathematics") refers to what was just being discussed.
+- If CONVERSATION STATE says Xena's previous reply OFFERED to do something and the student accepts — even with changes ("Yes, but I want to start with mathematics") — classify it as that action with explicit_action_requested=true, and gather its entities from the WHOLE recent conversation (for a plan: every task mentioned earlier, honouring the requested order by giving the first one priority "high"). If the student declines or talks about something else, classify what they actually said.
+- If the student corrects themselves inside one message ("tomorrow… actually no, Friday at 10"), use only the final, corrected values.
 - CONVERSATION STATE may show a pending question. If the current message answers it, keep the pending intent, set continues_pending_request=true and extract only the newly supplied details.
 - If the student changes subject while a question is pending, classify the new message on its own and set continues_pending_request=false.
 - "it", "that", "this one", "the one I just made" refer to the record under "Last record handled": use target_reference="last".
@@ -102,10 +107,10 @@ export function normalizeEntities(raw: RawIntentEntities, fullText: string, now:
   const timeExpression = text(raw.time_expression);
   if (timeExpression) {
     entities.timeExpression = timeExpression;
-    let parsed = extractTimeFromText(timeExpression);
+    let parsed = extractTimeFromText(spokenTimeToDigits(timeExpression));
     if (parsed && parsed.startsWith('AMBIGUOUS')) {
       // The surrounding sentence may settle AM/PM ("tomorrow evening at 6").
-      const inContext = extractTimeFromText(fullText);
+      const inContext = extractTimeFromText(spokenTimeToDigits(fullText));
       if (inContext && !inContext.startsWith('AMBIGUOUS')) parsed = inContext;
     }
     if (parsed && parsed.startsWith('AMBIGUOUS:')) {
@@ -116,6 +121,10 @@ export function normalizeEntities(raw: RawIntentEntities, fullText: string, now:
     }
   }
   if (!entities.time && entities.ambiguousHour === undefined) entities.time = clock(raw.time);
+  if (!entities.time) {
+    // "tomorrow morning" gives no clock time, but it settles a later "at 9".
+    entities.dayPart = detectDayPart(timeExpression || '') || detectDayPart(dateExpression || '') || detectDayPart(fullText);
+  }
 
   if (raw.repeat && raw.repeat !== 'unspecified') entities.repeat = raw.repeat;
   if (raw.priority && raw.priority !== 'unspecified') entities.priority = raw.priority;
@@ -172,7 +181,10 @@ function normalizeClassification(raw: RawIntentClassification, fullText: string,
     entities: normalizeEntities(raw.entities, fullText, now),
     additionalActions,
     reasoningSummary: (text(raw.reasoning_summary) || '').slice(0, 240),
-    source: 'model'
+    source: 'model',
+    topic: text(raw.topic)?.slice(0, 60),
+    topicShift: raw.topic_shift === 'new' || raw.topic_shift === 'return' ? raw.topic_shift : 'continue',
+    salientEntities: (raw.salient_entities || []).map(value => String(value).trim()).filter(Boolean).slice(0, 5)
   };
 }
 
@@ -205,6 +217,9 @@ function buildClassifierInput(userId: string, message: string, ctx: TurnContext)
       : '- Pending question: none',
     `- Last record handled: ${describeLastRecord(userId, ctx)}`
   ];
+  if (ctx.state.open_question?.type === 'offer') {
+    stateLines.push(`- Xena's previous reply OFFERED to do something: "${ctx.state.open_question.text}"`);
+  }
 
   const recent = ctx.history.slice(-6)
     .map(m => `${m.role === 'user' ? 'Student' : 'Xena'}: ${m.content.length > 300 ? m.content.slice(0, 300) + '…' : m.content}`)

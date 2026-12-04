@@ -23,8 +23,13 @@ const AGENT = 'reminder' as const;
 export function settleAmbiguousHour(entities: IntentEntities, text: string): IntentEntities {
   if (entities.time || entities.ambiguousHour === undefined) return entities;
   const hour = entities.ambiguousHour;
-  const pm = /\b(?:pm|p\.m\.?|afternoon|evening|night|tonight|soir|soir[ée]e|apr[èe]s[- ]midi|nuit)\b/i.test(text);
-  const am = /\b(?:am|a\.m\.?|morning|matin|matin[ée]e)\b/i.test(text);
+  let pm = /\b(?:pm|p\.m\.?|afternoon|evening|night|tonight|soir|soir[ée]e|apr[èe]s[- ]midi|nuit)\b/i.test(text);
+  let am = /\b(?:am|a\.m\.?|morning|matin|matin[ée]e)\b/i.test(text);
+  if (pm === am && entities.dayPart) {
+    // Nothing in this message settles it, but the student said "morning"/"evening" earlier.
+    am = entities.dayPart === 'morning';
+    pm = !am;
+  }
   if (pm === am) return entities;
   const resolved = pm ? (hour < 12 ? hour + 12 : hour) : (hour === 12 ? 0 : hour);
   const next = { ...entities, time: `${String(resolved).padStart(2, '0')}:00` };
@@ -98,18 +103,26 @@ async function create(input: AgentInput): Promise<AgentResult> {
   }
 
   if (missing.length > 0) {
+    // One focused question at a time — what, then when, then the exact time — while
+    // everything already said stays in the pending request.
     const what = entities.title ? `"${entities.title}"` : '';
+    const dayPartLabel: Record<string, [string, string]> = {
+      morning: ['in the morning', 'le matin'],
+      afternoon: ['in the afternoon', 'l\'après-midi'],
+      evening: ['in the evening', 'le soir'],
+      night: ['at night', 'le soir']
+    };
     let question: string;
-    if (missing.includes('title') && (missing.includes('time') || missing.includes('date'))) {
-      question = L(lang, 'What should I remind you about, and when?', 'Que dois-je te rappeler, et quand ?');
-    } else if (missing.includes('title')) {
+    if (missing.includes('title')) {
       question = L(lang, 'What should I remind you about?', 'Que dois-je te rappeler ?');
     } else if (missing.includes('date') && missing.includes('time')) {
-      question = L(lang, `When should I remind you to ${entities.title}?`, `Quand dois-je te rappeler : ${what} ?`);
+      question = L(lang, `When should I remind you about ${what}?`, `Quand dois-je te rappeler ${what} ?`);
     } else if (missing.includes('time')) {
-      question = L(lang,
-        `What time should I remind you to ${entities.title}${entities.date ? ` ${when(entities.date, undefined, input)}` : ''}?`,
-        `À quelle heure dois-je te rappeler : ${what}${entities.date ? ` ${when(entities.date, undefined, input)}` : ''} ?`);
+      const day = entities.date ? ` ${when(entities.date, undefined, input)}` : '';
+      const part = entities.dayPart ? dayPartLabel[entities.dayPart] : null;
+      question = part
+        ? L(lang, `What time ${part[0]}${day}?`, `À quelle heure ${part[1]}${day} ?`)
+        : L(lang, `What time should I remind you${day}?`, `À quelle heure dois-je te le rappeler${day} ?`);
     } else {
       question = L(lang, `Which day should I set the reminder ${what} for?`, `Pour quel jour dois-je mettre le rappel ${what} ?`);
     }
@@ -182,7 +195,7 @@ async function create(input: AgentInput): Promise<AgentResult> {
   };
 }
 
-async function locate(input: AgentInput, verb: { en: string; fr: string }): Promise<{ target?: Candidate; result?: AgentResult }> {
+async function locate(input: AgentInput, verb: { en: string; fr: string }): Promise<{ target?: Candidate; via?: string; result?: AgentResult }> {
   const { lang } = input;
   const all = candidates(input);
   const resolution = resolveTarget({
@@ -193,7 +206,7 @@ async function locate(input: AgentInput, verb: { en: string; fr: string }): Prom
     pending: input.pending
   });
 
-  if (resolution.status === 'found') return { target: resolution.candidate };
+  if (resolution.status === 'found') return { target: resolution.candidate, via: resolution.via };
 
   if (resolution.status === 'ambiguous') {
     const question = L(lang, `Which reminder should I ${verb.en}?`, `Quel rappel dois-je ${verb.fr} ?`) + '\n' + optionList(resolution.options);
@@ -277,6 +290,17 @@ async function remove(input: AgentInput): Promise<AgentResult> {
   const located = await locate(input, { en: 'delete', fr: 'supprimer' });
   if (!located.target) return located.result!;
   const target = located.target;
+
+  // Deleting cannot be undone. When the student did not name the reminder and Xena worked
+  // out which one they mean, it says which one and waits for a yes.
+  if ((located.via === 'last' || located.via === 'only') && !input.pending) {
+    return clarification(AGENT, input, {
+      kind: 'confirmation', missing: [], targetId: target.id,
+      question: L(lang,
+        `Delete the reminder "${target.title}" (${when(target.date!, target.time, input)})?`,
+        `Supprimer le rappel « ${target.title} » (${when(target.date!, target.time, input)}) ?`)
+    });
+  }
 
   const result = await input.tools.execute('delete_reminder', { id: target.id }, input.toolCtx);
   if (!result.ok) {

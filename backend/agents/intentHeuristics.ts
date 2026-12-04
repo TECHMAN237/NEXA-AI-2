@@ -66,6 +66,9 @@ const ACTION_SIGNAL = new RegExp([
  */
 export function mayNeedClassification(text: string, state: ConversationState, language: string): boolean {
   if (state.pending) return true;
+  // Xena just offered to do something: the reply ("yes, but start with maths") can only be
+  // understood in that light, whatever words it uses.
+  if (state.open_question?.type === 'offer') return true;
   if (language !== 'en' && language !== 'fr') return true; // heuristics only cover EN/FR
   if (ACTION_SIGNAL.test(text)) return true;
   // A bare follow-up to something Xena just handled ("at 7 instead", "and Friday too").
@@ -138,14 +141,82 @@ export function extractNotificationOffsets(text: string): number[] {
   return [...new Set(offsets)];
 }
 
-function timeEntity(text: string): Pick<IntentEntities, 'time' | 'timeExpression' | 'ambiguousHour'> {
-  const extracted = extractTimeFromText(text);
-  if (!extracted) return {};
+const SPOKEN_HOURS: Record<string, number> = {
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+  une: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, sept: 7, huit: 8, neuf: 9, dix: 10, onze: 11, douze: 12
+};
+const HOUR_WORD = Object.keys(SPOKEN_HOURS).join('|');
+const DAY_PART = "o'?clock|in the (?:morning|afternoon|evening)|this (?:morning|afternoon|evening)|at night|tonight|a\\.?m\\.?|p\\.?m\\.?|heures?|du (?:matin|soir)|de l'apr[èe]s[- ]midi";
+
+/**
+ * Rewrites spoken clock times into digits so the time parser can read them:
+ * "at nine in the morning" -> "at 9 in the morning", "half past six pm" -> "6:30 pm".
+ * Speech-to-text usually emits digits already; this covers the cases where it does not.
+ */
+export function spokenTimeToDigits(text: string): string {
+  const hour = (word: string) => SPOKEN_HOURS[word.toLowerCase()];
+  return text
+    .replace(new RegExp(`\\bhalf past (${HOUR_WORD}|\\d{1,2})\\b`, 'gi'), (_, h) => `${hour(h) ?? h}:30`)
+    .replace(new RegExp(`\\b(?:a )?quarter past (${HOUR_WORD}|\\d{1,2})\\b`, 'gi'), (_, h) => `${hour(h) ?? h}:15`)
+    .replace(new RegExp(`\\b(?:a )?quarter to (${HOUR_WORD}|\\d{1,2})\\b`, 'gi'), (_, h) => {
+      const value = Number(hour(h) ?? h);
+      return `${value === 1 ? 12 : value - 1}:45`;
+    })
+    // "nine in the morning" -> "9 in the morning" (but not the minutes word of "six ten pm").
+    .replace(new RegExp(`(?<!\\b(?:${HOUR_WORD})\\s)\\b(${HOUR_WORD})(\\s+)(${DAY_PART})`, 'gi'), (_, h, space, part) => `${hour(h)}${space}${part}`)
+    // "at nine" -> "at 9" (but leave "at six thirty pm" to the parser's own spoken-time rule).
+    .replace(new RegExp(`\\b(at|by|around|until|till|à|vers)\\s+(${HOUR_WORD})\\b(?!\\s+(?:thirty|fifteen|twenty|forty|fifty|ten|five|o'))`, 'gi'), (_, prep, h) => `${prep} ${hour(h)}`);
+}
+
+/** "tomorrow morning", "ce soir" -> the part of the day, when no clock time was given. */
+export function detectDayPart(text: string): IntentEntities['dayPart'] | undefined {
+  if (/\b(?:morning|matin|matin[ée]e)\b/i.test(text)) return 'morning';
+  if (/\b(?:afternoon|apr[èe]s[- ]midi)\b/i.test(text)) return 'afternoon';
+  if (/\b(?:evening|soir|soir[ée]e)\b/i.test(text)) return 'evening';
+  if (/\b(?:tonight|night|nuit)\b/i.test(text)) return 'night';
+  return undefined;
+}
+
+function timeEntity(rawText: string): Pick<IntentEntities, 'time' | 'timeExpression' | 'ambiguousHour' | 'dayPart'> {
+  const text = spokenTimeToDigits(rawText);
+  // "around 10", "about 9", "vers 18h" are still a time.
+  const extracted = extractTimeFromText(text.replace(/\b(?:around|about|approximately|roughly|circa|vers|environ)\s+(?=\d)/gi, 'at '));
+  const dayPart = detectDayPart(text);
+  if (!extracted) return dayPart ? { dayPart } : {};
   if (extracted.startsWith('AMBIGUOUS')) {
     const hour = Number.parseInt(extracted.split(':')[1], 10);
-    return Number.isFinite(hour) ? { ambiguousHour: hour } : {};
+    return Number.isFinite(hour) ? { ambiguousHour: hour, ...(dayPart ? { dayPart } : {}) } : {};
   }
   return isClockTime(extracted) ? { time: extracted.slice(0, 5) } : {};
+}
+
+const CORRECTION_MARKER = /(?:\s*(?:\.{2,}|…|,|;|—|–|-)\s*|\s+)(?:actually(?:,)? no|no(?:,)? wait|wait(?:,)? no|no(?:,)? actually|actually|i mean|i meant|sorry|scratch that|or rather|rather|make that|non(?:,)? en fait|en fait non|enfin non|non plut[oô]t|plut[oô]t|je veux dire|pardon)\b[,\s]*/i;
+const DATE_WORDS = /\b(?:(?:next|this|on)\s+)?(?:today|tomorrow|tonight|the day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|demain|aujourd'hui|apr[èe]s[- ]demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b/gi;
+const TIME_WORDS = /\b(?:at|around|about|vers|à)\s+\d{1,2}(?::\d{2}|h\d{0,2})?\s*(?:am|pm|a\.m\.|p\.m\.)?(?:\s+(?:in the|this|at)\s+(?:morning|afternoon|evening|night))?/gi;
+
+/**
+ * Resolves a correction made inside one utterance, as people do when speaking:
+ *   "Remind me tomorrow… actually no, Friday at around 10 in the morning, to call my supervisor"
+ *   -> "Remind me Friday at around 10 in the morning, to call my supervisor"
+ * The value given BEFORE the correction is dropped when the same kind of value (a day, a
+ * time) is given again after it. A correction at the very start of a message refers to the
+ * previous turn and is left untouched.
+ */
+export function resolveSelfCorrection(text: string): string {
+  const match = CORRECTION_MARKER.exec(text);
+  if (!match || match.index < 8) return text;
+  const before = text.slice(0, match.index);
+  const after = text.slice(match.index + match[0].length);
+  if (after.trim().length < 2) return text;
+
+  let kept = before;
+  const hasDateAfter = extractExplicitDateFromText(after).isExplicit;
+  const hasTimeAfter = Boolean(extractTimeFromText(spokenTimeToDigits(after).replace(/\b(?:around|about|vers|environ)\s+(?=\d)/gi, 'at ')));
+  if (!hasDateAfter && !hasTimeAfter) return text;
+  if (hasDateAfter) kept = kept.replace(DATE_WORDS, ' ');
+  if (hasTimeAfter) kept = kept.replace(TIME_WORDS, ' ');
+  if (kept === before) return text;
+  return `${kept.replace(/\s+/g, ' ').replace(/[\s,.;…-]+$/, '')} ${after}`.trim();
 }
 
 function dateEntity(text: string, now: ZonedNow): Pick<IntentEntities, 'date' | 'dateExpression'> {
@@ -153,7 +224,26 @@ function dateEntity(text: string, now: ZonedNow): Pick<IntentEntities, 'date' | 
   return info.isExplicit && info.date ? { date: info.date, dateExpression: info.matchedText } : {};
 }
 
+const OFFER_IN_REPLY = /\b(?:do you want (?:me|us) to|would you like (?:me|us) to|want me to|shall (?:i|we)|should (?:i|we) (?:go ahead|set|create|add|save|schedule|register|organi[sz]e|plan|put)|i can (?:set|create|add|save|schedule|register|organi[sz]e|plan)[^.?!]*\bif you(?:'d)? like|veux[- ]tu que (?:je|nous|l'on|on)|tu veux que (?:je|nous|on)|voulez[- ]vous que je|souhaites[- ]tu que je|je peux (?:te |vous )?(?:cr[ée]er|ajouter|enregistrer|organiser|planifier)[^.?!]*\bsi tu veux)\b[^?]*\?/i;
+
+/**
+ * Finds an offer to act in a reply Xena gave in conversation ("Do you want me to set a
+ * reminder for that?"). Returns the offering sentence, or null.
+ */
+export function detectOfferInReply(reply: string): string | null {
+  const match = reply.match(OFFER_IN_REPLY);
+  if (!match) return null;
+  const start = Math.max(reply.lastIndexOf('.', match.index!), reply.lastIndexOf('\n', match.index!), reply.lastIndexOf('!', match.index!)) + 1;
+  return reply.slice(start, match.index! + match[0].length).trim().slice(0, 240);
+}
+
+/** "Yes", "yes, but…", "ok do it", "oui, mais…" — an acceptance, possibly with changes. */
+export function startsWithAffirmation(text: string): boolean {
+  return /^\s*(?:yes|yeah|yep|yup|sure|ok|okay|alright|please do|go ahead|do it|absolutely|definitely|of course|sounds good|perfect|let'?s do (?:it|that)|oui|ouais|d'?accord|vas[- ]y|bien s[uû]r|allons[- ]y|parfait)\b/i.test(text);
+}
+
 const NON_TITLE_WORDS = new Set([
+  'about', 'me', 'anything', 'stuff', 'things', 'some', 'any', 'remind', 'reminder',
   'on', 'at', 'for', 'in', 'to', 'of', 'the', 'a', 'an', 'my', 'this', 'that', 'it', 'is', 'and', 'with', 'next',
   'today', 'tomorrow', 'tonight', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
   'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november',
@@ -210,6 +300,9 @@ export function planTasks(text: string, date: string): PlanTaskEntity[] {
       // Statements about availability ("I am available between 8 and 6") are not tasks.
       if (/\b(?:available|availability|free between|disponible|libre entre)\b/i.test(constraint.title) ||
           /^(?:i am|i'm|i will be|i'll be|je suis|je serai)\b/i.test(constraint.title.trim())) continue;
+      // The request itself ("can you help me organize tomorrow") is not one of the tasks.
+      if (/^(?:can|could|would|will) you\b|^(?:please\s+)?help me\b|^(?:peux|pourrais)[- ]tu\b|^aide[- ]moi\b/i.test(constraint.title.trim()) ||
+          /\b(?:organi[sz]e|planifie|organise|schedule everything|plan (?:my|the) (?:day|week))\b/i.test(constraint.title)) continue;
       if (!isPlausibleTitle(constraint.title)) continue;
       tasks.push({
         title: constraint.title.trim(),
@@ -256,7 +349,10 @@ export function availability(text: string): Pick<IntentEntities, 'availableFrom'
 
 const P = {
   vaultRetrieve: /\b(?:what did i (?:ask|tell|want) you to (?:remember|keep|save|store|note)|what (?:do|did) you (?:remember|have saved|keep)|what(?:'s| is| do i have) in my vault|show (?:me )?my vault|open my vault|what have i (?:saved|stored)|what did i (?:save|store)|do you remember (?:what|where|when|who|my|the|that)|remind me what i (?:told|asked) you|check my vault|search my vault|qu'est[- ]ce que je t'ai (?:demand[ée] de (?:retenir|garder|noter)|dit de retenir)|qu'y a[- ]t[- ]il dans mon (?:coffre|vault)|montre[- ]moi mon (?:coffre|vault)|tu te souviens (?:de|que|où|quand))/i,
-  vaultSave: /(?:^\s*(?:vault|volt|coffre)\s*[:,\-]|\bremember (?:that|this)\b|\b(?:save|store|keep|put|note|add|record)\b[^.?!]*\b(?:in|to|into)\s+(?:my\s+|the\s+)?vault\b|\bretiens (?:que|ceci|cela|ça)\b|\bsouviens[- ]toi (?:que|de)\b|\b(?:garde|enregistre|note|mets)\b[^.?!]*\bdans\s+(?:mon|le)\s+(?:coffre|vault)\b|\bm[ée]morise\b)/i,
+  // A Vault COMMAND: an imperative addressed to Xena, or an explicit "…in my vault".
+  // "I need to remember that…" is a statement about the student, not a command (see vaultMention).
+  vaultSave: /(?:^\s*(?:vault|vaults|volt|volts|valts|coffre)\b(?!\s+(?:is|are|was|has|does|can|est)\b)|^\s*(?:(?:hey|ok|okay|so|xena|please|kindly|bonjour|salut)[\s,]+)*(?:(?:can|could|would|will) you (?:please )?|(?:peux|pourrais)[- ]tu )?(?:remember (?:that|this)|retiens (?:que|ceci|cela|ça)|souviens[- ]toi (?:que|de)|m[ée]morise)\b|\b(?:save|store|keep|put|note|add|record)\b[^.?!]*\b(?:in|to|into)\s+(?:my\s+|the\s+)?vault\b|\b(?:garde|enregistre|note|mets)\b[^.?!]*\bdans\s+(?:mon|le)\s+(?:coffre|vault)\b)/i,
+  vaultMention: /\b(?:i|we)\s+(?:really\s+|just\s+|also\s+|absolutely\s+)?(?:need|have|ought|want|must|should|got|'ve got)(?:\s+to)?\s+(?:try\s+to\s+)?(?:remember|not forget|keep in mind)\s+that\s+(.{6,})$|\b(?:il faut que je|je dois|je ne dois pas)\s+(?:me souvenir|me rappeler|oublier)\s+que\s+(.{6,})$/i,
   vaultDelete: /\b(?:delete|remove|erase|forget|clear|supprime|efface|oublie|enl[èe]ve)\b[^.?!]*\b(?:vault|note|memory|what i (?:told|asked) you|coffre|m[ée]moire)\b/i,
   vaultUpdate: /\b(?:update|change|correct|edit|modify|modifie|corrige|mets [àa] jour)\b[^.?!]*\b(?:vault|note|coffre)\b/i,
 
@@ -272,7 +368,7 @@ const P = {
 
   planRetrieve: /\b(?:what(?:'s| is)|show|see|view|display|open|tell me|montre|affiche|quel est)\b[^.?!]*\b(?:my|mon|ma)\s+(?:plan|schedule|planning|programme|emploi du temps)\b/i,
   planUpdate: /\b(?:move|change|update|adjust|modify|swap|remove|add|shift|d[ée]place|modifie|ajoute|enl[èe]ve|change)\b[^.?!]*\b(?:(?:my|the|mon|le)\s+(?:plan|schedule|planning|programme)|(?:in|to|from|dans|[àa]|de) (?:my|the|mon|le) (?:plan|schedule|planning))\b/i,
-  planGenerate: /(?:\b(?:organi[sz]e|plan|schedule|arrange|structure|planifie|organise)\b[^.?!]*\b(?:my|ma|mon|mes)\s+(?:day|week|morning|afternoon|evening|night|schedule|time|tasks?|work|revision|study|journ[ée]e|semaine|matin[ée]e|apr[èe]s[- ]midi|soir[ée]e|temps|t[âa]ches?|r[ée]visions?)\b|\b(?:make|create|generate|build|give me|draw up|prepare|fais|cr[ée]e|g[ée]n[èe]re|pr[ée]pare)\b[^.?!]*\b(?:plan|schedule|timetable|planning|programme|emploi du temps)\b|\b(?:organi[sz]e|plan|organise|planifie)\s+(?:it|this|that|these|them|all (?:of )?(?:this|that)|ça|cela|tout ça)\b)/i,
+  planGenerate: /(?:\b(?:organi[sz]e|plan|schedule|arrange|structure|planifie|organise)\b[^.?!]*\b(?:my|ma|mon|mes)\s+(?:day|week|morning|afternoon|evening|night|schedule|time|tasks?|work|revision|study|journ[ée]e|semaine|matin[ée]e|apr[èe]s[- ]midi|soir[ée]e|temps|t[âa]ches?|r[ée]visions?)\b|\b(?:organi[sz]e|plan|planifie|organise)\s+(?:for\s+)?(?:tomorrow|today|tonight|the day|the week|this week|next week|demain|aujourd'hui|la journ[ée]e|la semaine)\b|\b(?:make|create|generate|build|give me|draw up|prepare|fais|cr[ée]e|g[ée]n[èe]re|pr[ée]pare)\b[^.?!]*\b(?:plan|schedule|timetable|planning|programme|emploi du temps)\b|\b(?:organi[sz]e|plan|organise|planifie)\s+(?:it|this|that|these|them|all (?:of )?(?:this|that)|ça|cela|tout ça)\b)/i,
 
   studyQuery: /\b(?:weak(?:est)? (?:subjects?|courses?)|strong(?:est)? subjects?|which subjects?|my subjects|my courses|confidence levels?|study progress|academic progress|how am i doing|my exams?|when (?:is|are) my exams?|exam dates?|days? (?:left|until)[^.?!]*exam|what should i (?:study|revise|focus on)|study tracking|mati[èe]res? faibles?|mes mati[èe]res|mes examens|quand (?:est|sont) mes? examens?|que dois[- ]je r[ée]viser)\b/i,
 
@@ -301,7 +397,10 @@ function base(intent: IntentName, explicit: boolean, entities: IntentEntities, l
 
 /** Entities for a message that answers a pending clarification question. */
 export function extractContinuationEntities(text: string, missing: string[], now: ZonedNow): IntentEntities {
-  const entities: IntentEntities = { ...dateEntity(text, now), ...timeEntity(text) };
+  // A bare number answers "what time?": "7" means "at 7".
+  const bareHour = missing.includes('time') && /^\s*\d{1,2}(?::\d{2})?\s*[.!]?\s*$/.test(text);
+  const entities: IntentEntities = { ...dateEntity(text, now), ...timeEntity(bareHour ? `at ${text.trim().replace(/[.!]$/, '')}` : text) };
+  if (bareHour) return entities;
   const offsets = extractNotificationOffsets(text);
   if (offsets.length) entities.notificationOffsetsMinutes = offsets;
   if (missing.includes('title') || missing.includes('content')) {
@@ -321,9 +420,19 @@ export function extractContinuationEntities(text: string, missing: string[], now
 }
 
 export function heuristicClassify(text: string, state: ConversationState, now: ZonedNow): IntentResult {
-  const trimmed = text.trim();
+  // Spoken clock times are rewritten to digits, and a correction made within the utterance
+  // ("tomorrow… actually no, Friday") is resolved, once, for every parser used below.
+  const trimmed = resolveSelfCorrection(spokenTimeToDigits(text.trim()))
+    // "around 10 in the morning" is a time; "about 3 hours" is not.
+    .replace(/\b(?:around|about|approximately|roughly|vers|environ)\s+(?=\d{1,2}(?::\d{2}|h\d{0,2}\b|\s*(?:am|pm|a\.m|p\.m|in the (?:morning|afternoon|evening)|at night|o'clock|du (?:matin|soir))))/gi, 'at ');
   const language = detectLanguage(trimmed);
   const isQuestion = /\?\s*$/.test(trimmed) || /^(?:what|when|where|who|why|how|which|is|are|do|does|did|can|could|should|would|will|qu'|quoi|quand|où|qui|pourquoi|comment|quel|quelle|est[- ]ce)\b/i.test(trimmed);
+  // "Can you create reminders?" asks what Xena is able to do. "Can you remind me…?" and
+  // "Can you set a reminder for 5 PM?" are polite requests: they name the student or a time.
+  const isCapabilityQuestion = P.capabilityQuestion.test(trimmed)
+    && !/\b(?:me|my|mine|us|our|moi|mon|ma|mes|nous)\b/i.test(trimmed)
+    && !extractExplicitDateFromText(trimmed, now.wallClock).isExplicit
+    && !extractTimeFromText(trimmed);
 
   // --- Vault ------------------------------------------------------------------------
   if (P.vaultRetrieve.test(trimmed)) {
@@ -372,7 +481,7 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
       targetTitle: title, targetDate: selectorDate, targetReference: title ? 'named' : undefined
     }, language, 0.85, 'Explicit request to change a reminder.');
   }
-  if (P.reminderCreate.test(trimmed) && !P.capabilityQuestion.test(trimmed)) {
+  if (P.reminderCreate.test(trimmed) && !isCapabilityQuestion) {
     const params = extractReminderParams({}, trimmed, now.wallClock);
     const entities: IntentEntities = { title: params.title?.trim() || undefined };
     if (params.isDateExplicit && params.date) entities.date = params.date;
@@ -380,6 +489,10 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
     else if (params.time && params.time.startsWith('AMBIGUOUS:')) {
       const hour = Number.parseInt(params.time.split(':')[1], 10);
       if (Number.isFinite(hour)) entities.ambiguousHour = hour;
+    }
+    if (!entities.time) {
+      const dayPart = detectDayPart(trimmed);
+      if (dayPart) entities.dayPart = dayPart;
     }
     if (params.repeat && params.repeat !== 'none') entities.repeat = params.repeat;
     if (params.priority && params.priority !== 'medium') entities.priority = params.priority;
@@ -420,7 +533,7 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
   if (P.planUpdate.test(trimmed) && !/\b(?:make|create|generate|build|fais|cr[ée]e|g[ée]n[èe]re)\b/i.test(trimmed)) {
     return base('update_plan', true, { ...dateEntity(trimmed, now), query: trimmed }, language, 0.7, 'Request to change a saved plan.');
   }
-  if (P.planGenerate.test(trimmed) && !P.capabilityQuestion.test(trimmed)) {
+  if (P.planGenerate.test(trimmed) && !isCapabilityQuestion) {
     const when = dateEntity(trimmed, now);
     const date = when.date || now.date;
     const tasks = planTasks(trimmed, date);
@@ -438,6 +551,13 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
   }
 
   // --- Mention without a request: a candidate Xena may OFFER, never execute --------------
+  const vaultMention = trimmed.match(P.vaultMention);
+  if (vaultMention && !isQuestion) {
+    const content = (vaultMention[1] || vaultMention[2] || '').replace(/[.!\s]+$/, '').trim();
+    if (content.length >= 6) {
+      return base('vault_save', false, { content }, language, 0.6, 'The student said they need to remember something but did not ask Xena to save it.');
+    }
+  }
   if (P.eventMention.test(trimmed) && !isQuestion) {
     const params = extractEventParams(trimmed, undefined, now.wallClock);
     const entities: IntentEntities = {};

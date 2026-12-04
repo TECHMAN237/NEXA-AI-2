@@ -8,7 +8,7 @@ import MarkdownRenderer from './MarkdownRenderer.js';
 import { SpeechService } from '../services/SpeechService.js';
 import { ChatComposer } from './ChatComposer.js';
 import { LiveVoiceModal } from './LiveVoiceModal.js';
-import { getApiUrl, apiFetch } from '../config/api.js';
+import { getApiUrl, apiFetch, chatTurnHints } from '../config/api.js';
 
 interface AssistantViewProps {
   onNavigate: (view: string) => void;
@@ -88,13 +88,17 @@ export default function AssistantView({
     };
     setChatMessages(prev => [...prev, tempUserMsg]);
 
+    // One id for this turn, shared by the streaming request and its fallback, so a retry
+    // is recognised by the backend and never executed twice.
+    const turnHints = chatTurnHints();
+
     let streamCompleted = false;
     try {
       try {
         const response = await apiFetch('/api/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, type: 'text' })
+          body: JSON.stringify({ text, type: 'text', ...turnHints })
         }, 2);
 
         if (response.ok && response.body) {
@@ -181,7 +185,7 @@ export default function AssistantView({
         const res = await apiFetch('/api/chat/message', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text, type: 'text' })
+          body: JSON.stringify({ text, type: 'text', ...turnHints })
         }, 3);
         if (res.ok) {
           await fetchMessages();
