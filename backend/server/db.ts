@@ -1,16 +1,21 @@
 import fs from 'fs';
 import path from 'path';
-import { 
+import { EventEmitter } from 'events';
+import {
   User, Profile, Reminder, Task, Plan, Exam, 
   StudySession, Event, Memory, MemoryVaultItem, Message, Conversation, Notification,
   StudyTrackingData, StudySubject
 } from '../types/index.js';
 import { generateSubjectStudyPlan } from '../utils/studyPlanGenerator.js';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
+// XENA_DATA_DIR lets deployments (and the test suite) point the store at a dedicated
+// directory. Default behaviour is unchanged: <cwd>/data/db.json.
+export const DATA_DIR = process.env.XENA_DATA_DIR && process.env.XENA_DATA_DIR.trim()
+  ? path.resolve(process.env.XENA_DATA_DIR.trim())
+  : path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-interface Schema {
+export interface Schema {
   users: User[];
   profiles: Profile[];
   conversations: Conversation[];
@@ -27,6 +32,12 @@ interface Schema {
   notification_history: any[];
   smart_actions: any[];
   study_tracking: StudyTrackingData[];
+  // --- Xena Intelligent Orchestration Engine (additive collections) ---
+  conversation_states?: any[];
+  conversation_summaries?: any[];
+  scheduled_notifications?: any[];
+  notification_delivery_logs?: any[];
+  user_sessions?: any[];
 }
 
 const DEFAULT_DB: Schema = {
@@ -442,13 +453,58 @@ function readDb(): Schema {
 }
 
 function writeDb(db: Schema) {
-  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  // Write-then-rename so a crash mid-write can never leave a truncated db.json behind.
+  const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2));
+    fs.renameSync(tmpFile, DB_FILE);
+  } catch (err) {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch { /* noop */ }
+    // Fall back to the original direct write (e.g. filesystems that refuse rename-over).
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  }
+}
+
+/**
+ * Change notifications for schedulable records. Emitted AFTER the write has been persisted,
+ * from every code path that touches a reminder or event (REST controllers, the orchestration
+ * tools and the legacy action engine alike), so the notification scheduler can never miss one.
+ *
+ *   'reminder:changed' (userId, reminder)      'reminder:deleted' (userId, reminderId)
+ *   'event:changed'    (userId, event)         'event:deleted'    (userId, eventId)
+ */
+export const dbEvents = new EventEmitter();
+
+function emitChange(event: string, ...args: unknown[]): void {
+  try {
+    dbEvents.emit(event, ...args);
+  } catch (err) {
+    console.error(`[DB_EVENTS] listener for ${event} failed:`, err);
+  }
 }
 
 export const dbService = {
   // Base Getter
   getDb: readDb,
   writeDb: writeDb,
+
+  /**
+   * Read-modify-write helper for the orchestration layer. The callback receives the full
+   * store, mutates it, and the result is persisted in a single write.
+   */
+  transact: <T>(fn: (db: Schema) => T): T => {
+    const db = readDb();
+    const result = fn(db);
+    writeDb(db);
+    return result;
+  },
+
+  getMessagesForUser: (userId: string, conversationId: string): Message[] => {
+    const db = readDb();
+    const owned = db.conversations.some(c => c.id === conversationId && c.user_id === userId);
+    if (!owned) return [];
+    return db.messages.filter(m => m.conversation_id === conversationId);
+  },
 
   // User & Auth
   getUserByEmail: (email: string): User | undefined => {
@@ -570,6 +626,7 @@ export const dbService = {
     };
     db.reminders.push(newReminder);
     writeDb(db);
+    emitChange('reminder:changed', userId, newReminder);
     return newReminder;
   },
 
@@ -578,8 +635,22 @@ export const dbService = {
     const idx = db.reminders.findIndex(r => r.id === id && r.user_id === userId);
     if (idx === -1) return undefined;
 
-    db.reminders[idx] = { ...db.reminders[idx], ...updates };
+    const previous = db.reminders[idx];
+    const merged: Reminder = { ...previous, ...updates };
+    // `scheduled_at` is an absolute instant derived from date + time. When a caller moves
+    // the date or time without supplying a fresh instant (e.g. the snooze button, which
+    // re-sends the whole record), the stale instant must not win over the new wall clock.
+    const movedWallClock =
+      (updates.date !== undefined && updates.date !== previous.date) ||
+      (updates.time !== undefined && updates.time !== previous.time);
+    const suppliedFreshInstant = updates.scheduled_at !== undefined && updates.scheduled_at !== previous.scheduled_at;
+    if (movedWallClock && !suppliedFreshInstant) {
+      delete merged.scheduled_at;
+    }
+
+    db.reminders[idx] = merged;
     writeDb(db);
+    emitChange('reminder:changed', userId, db.reminders[idx]);
     return db.reminders[idx];
   },
 
@@ -589,6 +660,7 @@ export const dbService = {
     db.reminders = db.reminders.filter(r => !(r.id === id && r.user_id === userId));
     if (db.reminders.length !== initialLen) {
       writeDb(db);
+      emitChange('reminder:deleted', userId, id);
       return true;
     }
     return false;
@@ -847,6 +919,7 @@ export const dbService = {
     };
     db.events.push(newEvent);
     writeDb(db);
+    emitChange('event:changed', userId, newEvent);
     return newEvent;
   },
 
@@ -857,6 +930,7 @@ export const dbService = {
 
     db.events[idx] = { ...db.events[idx], ...updates };
     writeDb(db);
+    emitChange('event:changed', userId, db.events[idx]);
     return db.events[idx];
   },
 
@@ -866,6 +940,7 @@ export const dbService = {
     db.events = db.events.filter(e => !(e.id === id && e.user_id === userId));
     if (db.events.length !== initialLen) {
       writeDb(db);
+      emitChange('event:deleted', userId, id);
       return true;
     }
     return false;

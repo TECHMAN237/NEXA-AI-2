@@ -20,8 +20,11 @@ export class EventRepositoryImpl implements EventRepository {
       location: data.location || 'Online',
       description: data.description || '',
       reminder_time: data.reminder_time || '30 minutes before',
-      participants: data.participants || []
-    });
+      participants: data.participants || [],
+      ...(Array.isArray((data as any).advance_notification_offsets_minutes)
+        ? { advance_notification_offsets_minutes: (data as any).advance_notification_offsets_minutes }
+        : {})
+    } as any);
   }
 
   async update(userId: string, id: string, data: Partial<Event>): Promise<Event | null> {

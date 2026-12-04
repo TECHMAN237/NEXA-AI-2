@@ -659,7 +659,7 @@ export class PersonalContextEngine {
       const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
       const scopeLabel = hasExplicitTargetDate && targetDate
         ? `on ${formatReadableDate(targetDate)}`
-        : targetMonthIndex !== null
+        : targetMonthIndex !== null && targetMonthIndex !== undefined
           ? `in ${monthNames[targetMonthIndex - 1]}`
           : '';
 

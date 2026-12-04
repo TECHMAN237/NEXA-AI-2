@@ -63,6 +63,17 @@ export interface Reminder {
   voice_name?: string;
   source_id?: string;
   scheduled_at?: string;
+  /** Legacy flag still read by the context formatter; `status` is authoritative. */
+  completed?: boolean;
+  updated_at?: string;
+  /**
+   * When to notify, in minutes before the reminder time (0 = at the time).
+   * e.g. [60, 30, 0] for 17:30, 18:00 and 18:30 on an 18:30 reminder.
+   * Absent = deployment default (XENA_DEFAULT_REMINDER_OFFSETS_MINUTES).
+   */
+  notification_offsets_minutes?: number[];
+  /** Set once the next occurrence of a recurring reminder has been created. */
+  recurrence_spawned?: boolean;
 }
 
 export interface Task {
@@ -76,6 +87,8 @@ export interface Task {
   status: 'pending' | 'completed' | 'in_progress';
   created_at: string;
   reminder_enabled?: boolean;
+  /** Legacy flag still read by the context formatter; `status` is authoritative. */
+  completed?: boolean;
 }
 
 export interface PlanTimelineItem {
@@ -101,6 +114,11 @@ export interface Plan {
 export interface StudyPlanSlot {
   time: string;
   activity: string;
+  // Optional detailed fields produced by some generators and read by the context formatter.
+  subject?: string;
+  start_time?: string;
+  end_time?: string;
+  duration_minutes?: number;
 }
 
 export interface StudyPlanDay {
@@ -120,6 +138,10 @@ export interface StudySubject {
   id: string;
   name: string;
   level: number; // Current level / confidence percentage (0-100)
+  // Optional attributes written by the chat study flow and the UI.
+  difficulty?: string;
+  priority?: string;
+  exam_date?: string;
 }
 
 export interface StudyTrackingData {
@@ -135,6 +157,10 @@ export interface StudyTrackingData {
   study_plan?: StudyPlanDay[];
   created_at: string;
   updated_at: string;
+  // Legacy aliases still read by the context formatter (never written by current code).
+  exam_date?: string;
+  study_hours_per_day?: number;
+  preferred_study_time?: string;
 }
 
 export interface Exam {
@@ -178,6 +204,13 @@ export interface Event {
   reminder_time: string; // e.g., "30 minutes before"
   participants: string[]; // participant names or avatars
   created_at: string;
+  updated_at?: string;
+  /**
+   * Advance notifications, in minutes before the event (0 = at the event / on the day).
+   * e.g. [4320, 1440, 0] = three days before, the day before, and on the day.
+   * Absent = deployment default (XENA_DEFAULT_EVENT_OFFSETS_MINUTES).
+   */
+  advance_notification_offsets_minutes?: number[];
 }
 
 export interface Memory {

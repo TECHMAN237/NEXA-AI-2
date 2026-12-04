@@ -11,7 +11,10 @@
     "dev": "tsx backend/server.ts",
     "build": "npm run build --prefix frontend && npm run build --prefix backend",
     "start": "node backend/dist/server.cjs",
-    "lint": "tsc --noEmit --project frontend/tsconfig.json && tsc --noEmit --project backend/tsconfig.json"
+    "lint": "tsc --noEmit --project frontend/tsconfig.json && tsc --noEmit --project backend/tsconfig.json",
+    "test": "npm run test --prefix backend",
+    "models:verify": "npm run models:verify --prefix backend",
+    "eval:intent": "npm run eval:intent --prefix backend"
   },
   "dependencies": {},
   "devDependencies": {

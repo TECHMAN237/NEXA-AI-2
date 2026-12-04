@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Xena orchestration engine: operational logs (agent_execution_logs / model_usage_logs)
+# and temp files written next to the data store. Never commit these.
+data/logs/
+backend/data/logs/
+*.jsonl
+*.tmp

@@ -1,3 +1,4 @@
+import "./server/env.js";
 import express from "express";
 import path from "path";
 import fs from "fs";
@@ -24,9 +25,46 @@ import {
   notificationController
 } from "./utils/container.js";
 import { reminderScheduler } from "./services/ReminderScheduler.js";
+import { getOrchestrator, verifyConfiguredModels } from "./orchestration/index.js";
+import { getAIConfig } from "./providers/modelConfig.js";
+import { attachNotificationScheduler, notificationScheduler } from "./services/NotificationScheduler.js";
+import { notificationWorker } from "./jobs/NotificationWorker.js";
+import { conversationStateStore } from "./memory/ConversationStateStore.js";
+import { buildMetricsSnapshot } from "./observability/RequestTrace.js";
+import { recentLogs } from "./observability/logStore.js";
+import type { TurnResult } from "./orchestration/types.js";
 
 // Global user session state (default to user-1 for instant friction-free UX)
 let currentUserId = "user-1";
+
+/** True when chat turns are handled by the Xena Intelligent Orchestration Engine (XENA_ORCHESTRATOR=off restores the previous pipeline). */
+function orchestratorEnabled(): boolean {
+  return getAIConfig().orchestratorEnabled;
+}
+
+/** Optional per-request hints sent by the client. Both are validated downstream. */
+function turnHints(body: any): { clientTimezone?: string; clientTurnId?: string } {
+  const timezone = typeof body?.timezone === "string" && body.timezone.length <= 64 ? body.timezone : undefined;
+  const turnId = typeof body?.clientTurnId === "string" && body.clientTurnId.length <= 80 ? body.clientTurnId : undefined;
+  return { clientTimezone: timezone, clientTurnId: turnId };
+}
+
+/** Sliding-window request limiter for the AI endpoints (per signed-in user, else per IP). */
+const rateWindows = new Map<string, number[]>();
+function rateLimited(req: express.Request): boolean {
+  const limit = getAIConfig().rateLimitPerMinute;
+  if (limit <= 0) return false;
+  const key = currentUserId || req.ip || "anonymous";
+  const now = Date.now();
+  const recent = (rateWindows.get(key) || []).filter(t => now - t < 60_000);
+  if (recent.length >= limit) {
+    rateWindows.set(key, recent);
+    return true;
+  }
+  recent.push(now);
+  rateWindows.set(key, recent);
+  return false;
+}
 
 async function startServer() {
   const app = express();
@@ -573,6 +611,9 @@ async function startServer() {
     if (!currentUserId) return res.status(401).json({ error: "Unauthorized" });
     const conversation = dbService.getOrCreateConversation(currentUserId);
     dbService.clearMessages(conversation.id);
+    // The cleared transcript's pending question and rolling summary describe nothing any more.
+    getOrchestrator().resetConversation(currentUserId, conversation.id, { dropSummary: true });
+    ServerActionEngine.clearPendingDraft(currentUserId);
     res.json({ success: true });
   });
 
@@ -580,13 +621,105 @@ async function startServer() {
     if (!currentUserId) return res.status(401).json({ error: "Unauthorized" });
     const newConv = dbService.createNewConversation(currentUserId);
     ServerActionEngine.clearPendingDraft(currentUserId);
+    // A new conversation starts with no pending question carried over from the previous one.
+    conversationStateStore.clearPendingForUser(currentUserId);
     res.json({ conversation: newConv, success: true });
+  });
+
+  // ==================== SCHEDULED NOTIFICATION INBOX ====================
+  // Notifications delivered by the notification worker that this client has not shown yet
+  // (advance reminder notices, event notices, reminders that fired while the app was closed).
+  app.get("/api/notifications/pending", (req, res) => {
+    if (!currentUserId) return res.status(401).json({ error: "Unauthorized" });
+    res.json(notificationScheduler.listUnacknowledged(currentUserId).map(n => ({
+      id: n.id,
+      title: n.title,
+      body: n.body,
+      source_type: n.source_type,
+      source_id: n.source_id,
+      offset_minutes: n.offset_minutes,
+      fire_at: n.fire_at
+    })));
+  });
+
+  app.post("/api/notifications/ack", (req, res) => {
+    if (!currentUserId) return res.status(401).json({ error: "Unauthorized" });
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 100) : [];
+    res.json({ acknowledged: notificationScheduler.acknowledge(currentUserId, ids) });
+  });
+
+  // Notification schedule of one reminder or event (owner only).
+  app.get("/api/notifications/schedule/:sourceType/:sourceId", (req, res) => {
+    if (!currentUserId) return res.status(401).json({ error: "Unauthorized" });
+    const sourceType = req.params.sourceType === "event" ? "event" : "reminder";
+    res.json(notificationScheduler.listForSource(currentUserId, sourceType, req.params.sourceId).map(n => ({
+      id: n.id, offset_minutes: n.offset_minutes, fire_at: n.fire_at, status: n.status, attempts: n.attempts
+    })));
+  });
+
+  // ==================== ORCHESTRATION DEBUG & OBSERVABILITY ====================
+  // Disabled unless XENA_DEBUG_TOKEN is set; callers must present it in x-xena-debug-token.
+  // Responses carry operational metadata only (no message text, no Vault content, no keys).
+  const requireDebugToken = (req: express.Request, res: express.Response): boolean => {
+    const expected = getAIConfig().debugToken;
+    if (!expected) {
+      res.status(404).json({ error: `API route ${req.method} ${req.originalUrl} not found` });
+      return false;
+    }
+    if (req.get("x-xena-debug-token") !== expected) {
+      res.status(403).json({ error: "Forbidden" });
+      return false;
+    }
+    return true;
+  };
+
+  app.get("/api/debug/orchestrator", (req, res) => {
+    if (!requireDebugToken(req, res)) return;
+    res.json({ enabled: orchestratorEnabled(), ...getOrchestrator().describe() });
+  });
+
+  app.get("/api/debug/traces", (req, res) => {
+    if (!requireDebugToken(req, res)) return;
+    const limit = Math.min(200, Math.max(1, Number.parseInt(String(req.query.limit || "30"), 10) || 30));
+    res.json({
+      turns: recentLogs("agent_execution_logs", limit),
+      model_calls: recentLogs("model_usage_logs", limit * 3)
+    });
+  });
+
+  app.get("/api/debug/metrics", (req, res) => {
+    if (!requireDebugToken(req, res)) return;
+    res.json(buildMetricsSnapshot());
+  });
+
+  app.get("/api/debug/models", async (req, res) => {
+    if (!requireDebugToken(req, res)) return;
+    res.json(await verifyConfiguredModels(false));
   });
 
   app.post(["/api/chat", "/api/chat/message"], async (req, res) => {
     if (!currentUserId) return res.status(401).json({ error: "Unauthorized" });
     const { text, type } = req.body;
     if (!text) return res.status(400).json({ error: "Message text is required" });
+    if (rateLimited(req)) return res.status(429).json({ error: "Too many messages in a short time. Please wait a moment." });
+
+    // ---- Xena Intelligent Orchestration Engine ----
+    if (orchestratorEnabled()) {
+      const turn = await getOrchestrator().handleTurn({
+        userId: currentUserId,
+        text: String(text),
+        channel: type === "voice" ? "voice" : "chat",
+        messageType: type || "text",
+        ...turnHints(req.body)
+      });
+      return res.json({
+        userMessage: turn.userMessage,
+        assistantMessage: turn.assistantMessage,
+        intent: turn.legacyIntent,
+        actionResults: turn.legacyActionResults,
+        requestId: turn.requestId
+      });
+    }
 
     // Post-transcription contextual normalization
     const normalized = normalizeUserInput(text);
@@ -757,6 +890,28 @@ async function startServer() {
 
     if (!cleanedText) {
       return res.status(400).json({ error: "Empty input message" });
+    }
+    if (rateLimited(req)) return res.status(429).json({ error: "Too many messages in a short time. Please wait a moment." });
+
+    // ---- Xena Intelligent Orchestration Engine (voice channel) ----
+    if (orchestratorEnabled()) {
+      const turn = await getOrchestrator().handleTurn({
+        userId: currentUserId,
+        text,
+        channel: "voice",
+        messageType: type || "voice",
+        ...turnHints(req.body)
+      });
+      return res.json({
+        userMessage: turn.userMessage,
+        assistantMessage: turn.assistantMessage,
+        intent: turn.legacyIntent,
+        actionResults: turn.legacyActionResults,
+        replyText: turn.replyText,
+        spokenReplyText: formatTextForNaturalSpeech(turn.replyText),
+        requestId: turn.requestId,
+        timings: { totalMs: Date.now() - startTime, aiMs: Date.now() - startTime }
+      });
     }
 
     const conversation = dbService.getOrCreateConversation(currentUserId);
@@ -965,6 +1120,90 @@ async function startServer() {
       }
     };
 
+    // ---- Xena Intelligent Orchestration Engine (live voice) ----
+    // The orchestrator decides and executes; this route only turns the outcome into audio.
+    if (orchestratorEnabled()) {
+      try {
+        let firstAudioMs: number | undefined;
+        const onAudio = (pcmBase64: string) => {
+          if (firstAudioMs === undefined) firstAudioMs = Date.now() - reqStartMs;
+          safeWriteSse({ type: "audio", turnId, pcmBase64, sampleRate: 24000 });
+        };
+
+        const decideStartMs = Date.now();
+        const turn = await getOrchestrator().handleTurn({
+          userId: currentUserId,
+          text,
+          channel: "voice",
+          messageType: "voice",
+          generateReply: false,
+          ...turnHints(req.body)
+        });
+        const decideMs = Date.now() - decideStartMs;
+
+        if (turn.legacyActionResults.length > 0) {
+          safeWriteSse({ type: "actions", turnId, actionResults: turn.legacyActionResults });
+        }
+
+        let replyText = turn.replyText;
+        let spokenReply = "";
+        let assistantMsg: any = null;
+
+        if (replyText) {
+          // A verified outcome (action result, clarification, identity answer): persist it
+          // even if the student interrupts the audio, so the transcript reflects what was done.
+          assistantMsg = dbService.createMessage(turn.conversationId, { sender: "assistant", text: replyText, type: "voice" });
+          spokenReply = formatTextForNaturalSpeech(replyText);
+          safeWriteSse({ type: "transcript", turnId, delta: spokenReply, fullText: replyText, actionResults: turn.legacyActionResults });
+          if (!clientDisconnected) {
+            await streamSpeechWithGemini(spokenReply, onAudio, { voiceName, signal: streamAbortController.signal });
+          }
+        } else if (!clientDisconnected) {
+          // Open conversation: native Gemini Live audio turn (existing voice pipeline, unchanged).
+          let accumulated = "";
+          const finalReply = await streamGeminiLiveTurn(currentUserId, turn.conversationId, cleanedText, [], voiceName, {
+            onTranscriptDelta: (delta) => {
+              accumulated += delta;
+              safeWriteSse({ type: "transcript", turnId, delta });
+            },
+            onAudioChunk: onAudio,
+            signal: streamAbortController.signal
+          });
+          if (!clientDisconnected) {
+            replyText = (finalReply || accumulated || "I'm here and listening.").trim();
+            spokenReply = formatTextForNaturalSpeech(replyText);
+            assistantMsg = dbService.createMessage(turn.conversationId, { sender: "assistant", text: replyText, type: "voice" });
+          }
+        }
+
+        if (!clientDisconnected && replyText) {
+          safeWriteSse({
+            type: "done",
+            turnId,
+            replyText,
+            spokenReplyText: spokenReply,
+            assistantMessage: assistantMsg,
+            actionResults: turn.legacyActionResults,
+            serverMetrics: {
+              intentMs: decideMs,
+              actionMs: 0,
+              firstAudioMs,
+              totalMs: Date.now() - reqStartMs,
+              routeType: String(turn.legacyIntent.intent)
+            }
+          });
+        }
+        if (!res.writableEnded) res.end();
+      } catch (err: any) {
+        if (!clientDisconnected) {
+          console.error("[LIVE_STREAM_ERROR]", err);
+          safeWriteSse({ type: "error", turnId, error: err?.message || "Live stream error" });
+        }
+        if (!res.writableEnded) res.end();
+      }
+      return;
+    }
+
     const conversation = dbService.getOrCreateConversation(currentUserId);
     const recentLiveStreamHistory = dbService.getMessages(conversation.id).slice(-6);
     dbService.createMessage(conversation.id, {
@@ -1150,6 +1389,47 @@ async function startServer() {
     }
     // Flush immediate keep-alive comment so proxies (e.g. Render, Vercel) establish connection without waiting for model processing
     res.write(': ping\n\n');
+
+    // ---- Xena Intelligent Orchestration Engine (streaming chat) ----
+    if (orchestratorEnabled()) {
+      const writeSse = (payload: any) => {
+        if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      };
+      try {
+        if (rateLimited(req)) {
+          writeSse({ chunk: "You're sending messages very quickly — give me a moment and try again." });
+          writeSse({ done: true, fullText: "", actionResults: [] });
+          return res.end();
+        }
+        let streamed = "";
+        const turn: TurnResult = await getOrchestrator().handleTurn({
+          userId: currentUserId,
+          text: String(text),
+          channel: type === "voice" ? "voice" : "chat",
+          messageType: type || "text",
+          onChunk: (chunk: string) => {
+            streamed += chunk;
+            writeSse({ chunk });
+          },
+          ...turnHints(req.body)
+        });
+        // A turn answered from an earlier execution (client retry) streams nothing itself.
+        if (!streamed && turn.replyText) writeSse({ chunk: turn.replyText });
+        // The reply is already persisted at this point: the client refetches messages on `done`.
+        writeSse({
+          done: true,
+          fullText: turn.replyText,
+          message: turn.assistantMessage,
+          intent: turn.legacyIntent,
+          actionResults: turn.legacyActionResults,
+          requestId: turn.requestId
+        });
+      } catch (err: any) {
+        console.error("[Xena Stream Error]", err);
+        writeSse({ error: err?.message || "Stream error" });
+      }
+      return res.end();
+    }
 
     const conversation = dbService.getOrCreateConversation(currentUserId);
 
@@ -1339,7 +1619,37 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Xena AI full-stack backend running on port ${PORT}`);
-    reminderScheduler.start();
+    console.log(`[XENA] Orchestration engine: ${orchestratorEnabled() ? "ON" : "OFF (legacy chat pipeline)"}`);
+
+    if ((process.env.XENA_NOTIFICATION_ENGINE || "").toLowerCase() === "legacy") {
+      // Previous behaviour: in-process reminder loop, single notification per reminder.
+      reminderScheduler.start();
+    } else {
+      // Persistent schedule: one row per (record, offset), reconciled from the records.
+      attachNotificationScheduler();
+      notificationWorker.start();
+    }
+
+    // Never assume a configured model identifier exists: check each one against what the
+    // provider lists and report mismatches. Report-only at boot (an alias a provider serves
+    // but does not list must not be disabled); a model that really is unknown fails its
+    // first call with "model_not_found" and the router's circuit breaker then skips it.
+    verifyConfiguredModels(false)
+      .then(reports => {
+        for (const report of reports) {
+          if (!report.configured) {
+            console.log(`[XENA_MODELS] ${report.provider}: no credentials configured — provider disabled.`);
+          } else if (!report.reachable) {
+            console.warn(`[XENA_MODELS] ${report.provider}: could not list models (${report.error}); identifiers left unverified.`);
+          } else {
+            for (const model of report.models) {
+              if (model.served) console.log(`[XENA_MODELS] ${report.provider}:${model.model} verified.`);
+              else console.warn(`[XENA_MODELS] ${report.provider}:${model.model} is NOT in the provider's model list — check this identifier (used for: ${model.tasks.join(", ")}). It will be skipped automatically if calls to it fail.`);
+            }
+          }
+        }
+      })
+      .catch(err => console.warn("[XENA_MODELS] verification failed:", err?.message || err));
   });
 }
 
