@@ -428,7 +428,9 @@ export function formatReport(report: BenchmarkReport): string {
   lines.push('  scripted (including deliberately wrong or over-confident ones, to test the safeguards).');
   lines.push('  Live intent accuracy needs `npm run eval:intent` with provider keys.');
   lines.push('- **Latency is orchestration overhead only** (context, policy, tools, storage). It contains no');
-  lines.push('  network or model time, so it is a floor, not what a student will experience.');
+  lines.push('  network or model time, so it is a floor, not what a student will experience. The figures');
+  lines.push('  come from one run on the machine that generated this file; most of the time is file');
+  lines.push('  writes, so they move a lot with disk load and are indicative only.');
   lines.push('');
   lines.push('## Result');
   lines.push('');
