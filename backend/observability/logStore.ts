@@ -97,6 +97,7 @@ export interface LatencySummary {
   count: number;
   p50: number;
   p95: number;
+  p99: number;
   max: number;
 }
 
@@ -106,6 +107,7 @@ export function summarizeLatencies(values: number[]): LatencySummary {
     count: sorted.length,
     p50: percentile(sorted, 50),
     p95: percentile(sorted, 95),
+    p99: percentile(sorted, 99),
     max: sorted.length ? sorted[sorted.length - 1] : 0
   };
 }

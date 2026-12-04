@@ -428,8 +428,23 @@ function initDb() {
 
 initDb();
 
+/**
+ * Parsed copy of db.json, reused for as long as the file on disk is unchanged.
+ *
+ * One chat turn reads the store dozens of times; previously each read hit the disk, parsed
+ * the whole file and re-checked every id. Now only the first read after a change does.
+ * Callers still receive their own deep copy, exactly as before, so nothing a caller does
+ * to the object it gets back can leak into another read. Any write (ours, or an external
+ * edit, detected through the file's mtime and size) invalidates the cache.
+ */
+let readCache: { mtimeMs: number; size: number; data: Schema } | null = null;
+
 function readDb(): Schema {
   try {
+    const stat = fs.statSync(DB_FILE);
+    if (readCache && readCache.mtimeMs === stat.mtimeMs && readCache.size === stat.size) {
+      return structuredClone(readCache.data);
+    }
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     const parsed = JSON.parse(raw);
     let changed = false;
@@ -446,13 +461,16 @@ function readDb(): Schema {
     if (changed) {
       fs.writeFileSync(DB_FILE, JSON.stringify(parsed, null, 2));
     }
-    return parsed;
+    const current = changed ? fs.statSync(DB_FILE) : stat;
+    readCache = { mtimeMs: current.mtimeMs, size: current.size, data: parsed };
+    return structuredClone(parsed);
   } catch (e) {
     return DEFAULT_DB;
   }
 }
 
 function writeDb(db: Schema) {
+  readCache = null;
   // Write-then-rename so a crash mid-write can never leave a truncated db.json behind.
   const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
   try {

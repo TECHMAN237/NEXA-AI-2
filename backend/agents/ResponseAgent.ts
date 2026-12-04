@@ -36,6 +36,10 @@ export interface ResponseRequest {
   onChunk?: (chunk: string) => void;
   trace: RequestTrace;
   signal?: AbortSignal;
+  /** True when the turn has used most of its latency budget: skip optional model phrasing. */
+  overBudget?: boolean;
+  /** Turn counter, kept for symmetry with agents that vary their wording. */
+  variant?: number;
 }
 
 export class ResponseAgent {
@@ -52,6 +56,10 @@ export class ResponseAgent {
     const mode = getAIConfig().responseGeneration;
     if (mode === 'template') return false;
     if (!this.router.hasModelFor('response_generation')) return false;
+    if (request.overBudget && hasTemplatesFor(request.language)) {
+      request.trace.note('latency_budget:verified_summary_sent_without_model_phrasing');
+      return false;
+    }
     if (!hasTemplatesFor(request.language)) return true; // templates exist only in English and French
     if (mode === 'model') return true;
     if (request.channel === 'voice') return false; // spoken confirmations stay instant

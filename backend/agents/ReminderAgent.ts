@@ -6,7 +6,7 @@ import { addDays, zonedDateTimeToUtc } from '../utils/timezone.js';
 import { formatOffsetLabel, formatTimeLabel, joinList } from './language.js';
 import { isPlausibleTitle } from './intentHeuristics.js';
 import {
-  AgentInput, Candidate, L, clarification, failure, legacyResult, optionList, resolveTarget, toOptions, when
+  AgentInput, Candidate, L, clarification, failure, legacyResult, optionList, resolveTarget, toOptions, vary, when
 } from './shared.js';
 
 /**
@@ -170,9 +170,18 @@ async function create(input: AgentInput): Promise<AgentResult> {
       `You already have that reminder: "${reminder.title}" ${when(reminder.date, reminder.time, input)}. I didn't create a second one.`,
       `Tu as déjà ce rappel : « ${reminder.title} » ${when(reminder.date, reminder.time, input)}. Je n'en ai pas créé un deuxième.`);
   } else {
+    const at = when(reminder.date, reminder.time, input);
     summary = L(lang,
-      `Done — I'll remind you to ${reminder.title} ${when(reminder.date, reminder.time, input)}.`,
-      `C'est noté — je te rappellerai : « ${reminder.title} » ${when(reminder.date, reminder.time, input)}.`);
+      vary(input, [
+        `Done — I'll remind you to ${reminder.title} ${at}.`,
+        `Got it. I'll remind you to ${reminder.title} ${at}.`,
+        `All set — reminder to ${reminder.title}, ${at}.`
+      ]),
+      vary(input, [
+        `C'est noté — je te rappellerai : « ${reminder.title} » ${at}.`,
+        `D'accord, je te rappellerai « ${reminder.title} » ${at}.`,
+        `C'est fait : je te rappellerai « ${reminder.title} » ${at}.`
+      ]));
     summary += notificationLine(input, offsets);
     if (reminder.repeat && reminder.repeat !== 'none') {
       const every = { daily: L(lang, 'every day', 'tous les jours'), weekly: L(lang, 'every week', 'toutes les semaines'), monthly: L(lang, 'every month', 'tous les mois') }[reminder.repeat];

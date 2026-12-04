@@ -71,6 +71,10 @@ export function mayNeedClassification(text: string, state: ConversationState, la
   if (state.open_question?.type === 'offer') return true;
   if (language !== 'en' && language !== 'fr') return true; // heuristics only cover EN/FR
   if (ACTION_SIGNAL.test(text)) return true;
+  // A follow-up about the plan just discussed ("make the second activity shorter", "why that order?").
+  if (state.last_kind === 'plan' && /\b(?:activity|activities|task|block|session|first|second|third|last|shorter|longer|more time|less time|why|explain|activit[ée]|t[âa]che|bloc|premi[èe]re?|deuxi[èe]me|pourquoi)\b/i.test(text)) {
+    return true;
+  }
   // A bare follow-up to something Xena just handled ("at 7 instead", "and Friday too").
   if (state.last_kind && text.trim().split(/\s+/).length <= 8 &&
       (extractTimeFromText(text) || extractExplicitDateFromText(text).isExplicit)) {
@@ -244,6 +248,7 @@ export function startsWithAffirmation(text: string): boolean {
 
 const NON_TITLE_WORDS = new Set([
   'about', 'me', 'anything', 'stuff', 'things', 'some', 'any', 'remind', 'reminder',
+  'between', 'from', 'until', 'till', 'then', 'also', 'entre', 'jusqu', 'puis', 'et', 'ou', 'or',
   'on', 'at', 'for', 'in', 'to', 'of', 'the', 'a', 'an', 'my', 'this', 'that', 'it', 'is', 'and', 'with', 'next',
   'today', 'tomorrow', 'tonight', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
   'january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november',
@@ -305,7 +310,8 @@ export function planTasks(text: string, date: string): PlanTaskEntity[] {
           /\b(?:organi[sz]e|planifie|organise|schedule everything|plan (?:my|the) (?:day|week))\b/i.test(constraint.title)) continue;
       if (!isPlausibleTitle(constraint.title)) continue;
       tasks.push({
-        title: constraint.title.trim(),
+        // "And finish my lab report" -> "Finish my lab report"
+        title: constraint.title.trim().replace(/^(?:and|then|also|et|puis)\s+/i, '').replace(/^./, c => c.toUpperCase()),
         durationMinutes: constraint.hasExplicitDuration ? constraint.durationMinutes : undefined,
         fixedStartTime: constraint.hasExplicitStartTime && constraint.fixedStartTimeStr && isClockTime(constraint.fixedStartTimeStr)
           ? constraint.fixedStartTimeStr
@@ -527,6 +533,16 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
   }
 
   // --- Planning -----------------------------------------------------------------------
+  // "Why did you suggest that schedule?" explains the existing plan; it never builds a new one.
+  if (/\b(?:why|explain|how come|pourquoi|explique)\b[^.!]*\b(?:plan|schedule|planning|programme|order|that way|comme [çc]a)\b/i.test(trimmed) && (state.last_kind === 'plan' || /\b(?:plan|schedule|planning|programme)\b/i.test(trimmed))) {
+    return base('retrieve_plan', true, { ...dateEntity(trimmed, now), query: 'explain' }, language, 0.8, 'Asks for the reasoning behind the existing plan.');
+  }
+  // A relative edit to the plan just discussed: "make the second activity shorter…".
+  if (state.last_kind === 'plan' &&
+      /\b(?:activity|activities|task|block|session|one|activit[ée]s?|t[âa]che|bloc)\b/i.test(trimmed) &&
+      /\b(?:shorter|longer|more time|less time|extend|shorten|reduce|swap|plus court|plus long|plus de temps|moins de temps)\b/i.test(trimmed)) {
+    return base('update_plan', true, { query: trimmed }, language, 0.8, 'Relative edit to the plan just discussed.');
+  }
   if (P.planRetrieve.test(trimmed) && !P.planGenerate.test(trimmed)) {
     return base('retrieve_plan', true, { ...dateEntity(trimmed, now) }, language, 0.8, 'Request to see a saved plan.');
   }

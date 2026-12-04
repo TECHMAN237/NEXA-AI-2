@@ -247,7 +247,7 @@ function busyFromEvents(ctx: ToolContext, date: string): Array<{ title: string; 
     });
 }
 
-function savePlan(ctx: ToolContext, date: string, timeline: PlanTimelineItem[], suggestions: string): { plan: Plan; replaced: boolean } {
+function savePlan(ctx: ToolContext, date: string, timeline: PlanTimelineItem[], suggestions: string, rationale: string[]): { plan: Plan; replaced: boolean } {
   const existing = dbService.getPlans(ctx.userId).find(p => p.date === date);
   if (existing) {
     // One plan per day: a new plan for the same date replaces the previous timeline.
@@ -255,12 +255,47 @@ function savePlan(ctx: ToolContext, date: string, timeline: PlanTimelineItem[], 
       const row = db.plans.find(p => p.id === existing.id && p.user_id === ctx.userId)!;
       row.timeline = timeline;
       row.suggestions = suggestions;
+      (row as any).rationale = rationale;
       (row as any).updated_at = new Date().toISOString();
       return { ...row };
     });
     return { plan, replaced: true };
   }
-  return { plan: dbService.createPlan(ctx.userId, { date, timeline, suggestions }), replaced: false };
+  // The reasons behind the schedule are stored with it, so "why this plan?" can be answered
+  // later from what was actually decided instead of being made up.
+  return { plan: dbService.createPlan(ctx.userId, { date, timeline, suggestions, rationale } as any), replaced: false };
+}
+
+/** Keeps the order and the gaps between blocks while durations change; never overlaps an event. */
+function cascade(
+  blocks: Array<{ item: PlanTimelineItem; start: number; end: number }>,
+  originals: Array<{ start: number; end: number }>,
+  busy: Array<{ title: string; start: number; end: number }>
+): boolean {
+  for (let i = 0; i < blocks.length; i++) {
+    const duration = blocks[i].end - blocks[i].start;
+    let start = blocks[i].start;
+    if (i > 0) {
+      const originalGap = Math.max(0, originals[i].start - originals[i - 1].end);
+      start = blocks[i - 1].end + originalGap;
+    }
+    // Step over any existing commitment the shifted block would now run into.
+    let moved = true;
+    while (moved) {
+      moved = false;
+      for (const event of busy) {
+        if (overlaps(start, start + duration, event, 0)) {
+          start = event.end;
+          moved = true;
+        }
+      }
+    }
+    if (start + duration > 24 * 60) return false;
+    blocks[i].start = start;
+    blocks[i].end = start + duration;
+    blocks[i].item = { ...blocks[i].item, time: `${fromMinutes(start)} - ${fromMinutes(start + duration)}`, duration: durationLabel(duration) };
+  }
+  return true;
 }
 
 const generateStudyPlan: ToolDefinition = {
@@ -328,7 +363,17 @@ const generateStudyPlan: ToolDefinition = {
       outcome.unscheduled.length ? `Could not fit: ${outcome.unscheduled.map(u => u.title).join(', ')}.` : ''
     ].filter(Boolean).join(' ') || 'Plan built from the tasks and time you gave.';
 
-    const { plan, replaced } = savePlan(ctx, input.date, timeline, suggestions);
+    const rationale: string[] = [
+      'Tasks with a deadline are placed first, then high-priority tasks, then the others in the order you gave them.',
+      ...(outcome.blocks.some(b => /\(part \d+\/\d+\)/.test(b.title)) ? ['Tasks longer than two hours are split into focus blocks with a break in between.'] : []),
+      ...(outcome.blocks.some(b => b.kind === 'break') ? ['A lunch break is reserved because the plan runs across midday.'] : []),
+      ...outcome.keptFree.map(k => `${fromMinutes(k.start)} - ${fromMinutes(k.end)} is kept free for "${k.title}", which is already in your events.`),
+      ...assumptions,
+      ...outcome.assumptions,
+      ...outcome.unscheduled.map(u => `"${u.title}" was left out because ${u.reason}.`),
+      ...(input.notes?.trim() ? [input.notes.trim()] : [])
+    ];
+    const { plan, replaced } = savePlan(ctx, input.date, timeline, suggestions, rationale);
     if (!dbService.getPlans(ctx.userId).some(p => p.id === plan.id)) {
       throw new ToolError('internal_error', 'The plan could not be saved');
     }
@@ -391,10 +436,18 @@ const updateStudyPlan: ToolDefinition = {
     move: z.array(z.object({ title: z.string().min(1).max(160), start_time: clockTimeField })).max(10).optional(),
     remove: z.array(z.string().min(1).max(160)).max(10).optional(),
     add: z.array(TaskInput).max(10).optional(),
+    resize: z.array(z.object({
+      title: z.string().min(1).max(160).optional(),
+      index: z.number().int().min(1).max(40).optional(),
+      delta_minutes: z.number().int().min(-600).max(600).optional(),
+      duration_minutes: z.number().int().min(5).max(720).optional()
+    }).refine(r => (r.title !== undefined || r.index !== undefined) && (r.delta_minutes !== undefined || r.duration_minutes !== undefined), {
+      message: 'a block (title or position) and a new length are required'
+    })).max(10).optional(),
     available_from: clockTimeField.optional(),
     available_until: clockTimeField.optional()
-  }).refine(v => (v.move?.length || 0) + (v.remove?.length || 0) + (v.add?.length || 0) > 0, {
-    message: 'at least one change (move, remove or add) is required'
+  }).refine(v => (v.move?.length || 0) + (v.remove?.length || 0) + (v.add?.length || 0) + (v.resize?.length || 0) > 0, {
+    message: 'at least one change (move, remove, add or resize) is required'
   }),
   outputSchema: z.object({
     plan: PlanRecord,
@@ -450,6 +503,40 @@ const updateStudyPlan: ToolDefinition = {
       block.end = end;
       block.item = { ...block.item, time: `${fromMinutes(start)} - ${fromMinutes(end)}` };
       changes.push(`Moved "${block.item.title}" to ${fromMinutes(start)}.`);
+    }
+
+    if (input.resize && input.resize.length > 0) {
+      working.sort((a, b) => a.start - b.start);
+      // Positions ("the second activity") count the work blocks, not breaks.
+      const workBlocks = working.filter(w => !/break|pause/i.test(w.item.title));
+      const originals = working.map(w => ({ start: w.start, end: w.end }));
+      const snapshot = working.map(w => ({ ...w, item: { ...w.item } }));
+      const applied: string[] = [];
+      for (const change of input.resize as Array<{ title?: string; index?: number; delta_minutes?: number; duration_minutes?: number }>) {
+        const block = change.index !== undefined ? workBlocks[change.index - 1] : findBlock(change.title!);
+        const label = change.title || `#${change.index}`;
+        if (!block) {
+          notApplied.push({ title: label, reason: 'no such block in the plan' });
+          continue;
+        }
+        const current = block.end - block.start;
+        const next = change.duration_minutes !== undefined ? change.duration_minutes : current + (change.delta_minutes || 0);
+        if (next < 10) {
+          notApplied.push({ title: block.item.title, reason: 'it would become shorter than ten minutes' });
+          continue;
+        }
+        block.end = block.start + next;
+        applied.push(`"${block.item.title}" is now ${durationLabel(next)} (was ${durationLabel(current)}).`);
+      }
+      if (applied.length > 0) {
+        if (cascade(working, originals, busyFromEvents(ctx, plan.date))) {
+          changes.push(...applied);
+        } else {
+          // The new lengths do not fit in the day: put everything back.
+          working = snapshot;
+          notApplied.push({ title: 'resize', reason: 'the plan would run past midnight' });
+        }
+      }
     }
 
     if (input.add && input.add.length > 0) {

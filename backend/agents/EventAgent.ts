@@ -4,7 +4,7 @@ import type { Event } from '../types/index.js';
 import { isClockTime } from '../utils/timezone.js';
 import { formatOffsetLabel, joinList } from './language.js';
 import {
-  AgentInput, Candidate, L, clarification, failure, legacyResult, optionList, resolveTarget, toOptions, when
+  AgentInput, Candidate, L, clarification, failure, legacyResult, optionList, resolveTarget, toOptions, vary, when
 } from './shared.js';
 import { settleAmbiguousHour } from './ReminderAgent.js';
 import { isPlausibleTitle } from './intentHeuristics.js';
@@ -91,9 +91,18 @@ async function create(input: AgentInput): Promise<AgentResult> {
       `"${event.title}" is already in your events for ${when(event.date, eventTime(event), input)}. I didn't add it twice.`,
       `« ${event.title} » est déjà dans tes événements pour ${when(event.date, eventTime(event), input)}. Je ne l'ai pas ajouté une deuxième fois.`);
   } else {
+    const at = when(event.date, eventTime(event), input);
     summary = L(lang,
-      `Registered — "${event.title}" ${when(event.date, eventTime(event), input)}${where}.`,
-      `C'est enregistré — « ${event.title} » ${when(event.date, eventTime(event), input)}${where}.`);
+      vary(input, [
+        `Registered — "${event.title}" ${at}${where}.`,
+        `"${event.title}" is in your events, ${at}${where}.`,
+        `Done — I've added "${event.title}" ${at}${where}.`
+      ]),
+      vary(input, [
+        `C'est enregistré — « ${event.title} » ${at}${where}.`,
+        `« ${event.title} » est dans tes événements, ${at}${where}.`,
+        `C'est fait — j'ai ajouté « ${event.title} » ${at}${where}.`
+      ]));
     summary += advanceLine(input, offsets);
   }
 

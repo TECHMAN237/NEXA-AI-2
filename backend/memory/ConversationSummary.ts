@@ -2,6 +2,7 @@ import { dbService } from '../server/db.js';
 import { getAIConfig } from '../providers/modelConfig.js';
 import type { ModelRouter } from '../orchestration/ModelRouter.js';
 import type { Message } from '../types/index.js';
+import { estimateTokens, windowCount } from './window.js';
 
 /**
  * Rolling conversation summary (memory layer 2).
@@ -60,13 +61,17 @@ Use exactly these sections, omitting a section only if it is empty:
 Current topic:
 Important user statements:
 Decisions:
+Constraints:
 Active goals:
 Pending questions:
 Pending actions:
 Earlier references:
 
 Rules:
-- Record what the student said, wants and decided. Do not invent anything.
+- Record what the student said, wants and decided. Do not invent anything, and do not turn a guess into a fact.
+- Keep every date, time, deadline, number, name and subject code exactly as the student gave it. Never shorten a detail away to save space; drop whole resolved items instead.
+- When the student changed their mind, keep the CURRENT position and note the change in one clause ("now prefers mornings; earlier said evenings"). Mark a one-off exception as an exception, not as a new preference.
+- Keep questions that are still unanswered and things the student said they would come back to.
 - Drop pleasantries and anything already resolved and no longer relevant.
 - Reminders, events and plans are stored elsewhere: mention only that they were discussed, never their details as facts.
 - Never copy passwords, credentials or content the student asked to keep in the Vault.
@@ -117,10 +122,16 @@ export class SummaryManager {
   /** True when enough messages have left the short-term window to justify a refresh. */
   needsRefresh(userId: string, conversationId: string): boolean {
     const config = getAIConfig().memory;
-    const total = dbService.getMessagesForUser(userId, conversationId).length;
-    const outsideWindow = Math.max(0, total - config.shortTermMessages);
+    const messages = dbService.getMessagesForUser(userId, conversationId);
     const covered = summaryStore.get(userId, conversationId)?.covered_message_count || 0;
-    return outsideWindow - covered >= config.summaryTriggerMessages || covered > total;
+    if (covered > messages.length) return true; // the transcript was cleared
+    const outsideWindow = Math.max(0, messages.length - windowCount(messages));
+    const waiting = messages.slice(covered, outsideWindow);
+    if (waiting.length === 0) return false;
+    // Compress when enough has accumulated outside the window — measured both in messages
+    // and in estimated tokens, so a handful of long messages is not left unsummarised.
+    if (waiting.length >= config.summaryTriggerMessages) return true;
+    return waiting.reduce((sum, m) => sum + estimateTokens(m.text), 0) >= config.summaryTriggerTokens;
   }
 
   /** Fire-and-forget refresh, de-duplicated per conversation. Safe to call after every turn. */
@@ -148,7 +159,7 @@ export class SummaryManager {
       return true;
     }
 
-    const outsideWindow = Math.max(0, messages.length - config.shortTermMessages);
+    const outsideWindow = Math.max(0, messages.length - windowCount(messages));
     const covered = existing?.covered_message_count || 0;
     if (outsideWindow <= covered) return false;
 

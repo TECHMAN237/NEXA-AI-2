@@ -10,7 +10,7 @@ import { buildStudentContext, buildTurnContext } from '../memory/ContextManager.
 import { TEST_TIMEZONE } from './setup.js';
 
 const isSummaryCall = (call: RecordedCall) => call.system.startsWith('You maintain the running memory');
-const isConversationCall = (call: RecordedCall) => call.system.includes('ORCHESTRATION RULES FOR THIS REPLY');
+const isConversationCall = (call: RecordedCall) => call.system.includes('WHAT YOU CAN AND CANNOT DO IN THIS REPLY');
 
 /** Scripts both the conversation replies and the summariser of one provider. */
 function scriptConversation(provider: ScriptedProvider): void {

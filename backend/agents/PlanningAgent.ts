@@ -52,6 +52,40 @@ ${UNTRUSTED_DATA_RULE}`;
 const STUDY_WORDS = /\b(study|studying|revis|exam|exams|subject|subjects|course|courses|weak|[ée]tud|r[ée]vis|examen|mati[èe]re|cours)\b/i;
 const REMINDER_WORDS = /\b(remind me|with reminders|and remind|add reminders|set reminders|rappelle[- ]moi|avec (?:des )?rappels)\b/i;
 const REMOVE_WORDS = /\b(remove|delete|drop|cancel|take out|skip|supprime|enl[èe]ve|retire|annule)\b/i;
+const EXPLAIN_WORDS = /\b(?:why|explain|how come|reason(?:s|ing)?|justify|pourquoi|explique[rz]?|raison)\b/i;
+
+const ORDINALS: Array<[RegExp, number]> = [
+  [/\b(?:first|1st|premi[èe]re?)\b/i, 1],
+  [/\b(?:second|2nd|deuxi[èe]me|seconde?)\b/i, 2],
+  [/\b(?:third|3rd|troisi[èe]me)\b/i, 3],
+  [/\b(?:fourth|4th|quatri[èe]me)\b/i, 4],
+  [/\b(?:fifth|5th|cinqui[èe]me)\b/i, 5]
+];
+const SHORTER = /\b(?:shorter|less time|reduce|shorten|cut down|trim|plus court|moins de temps|r[ée]dui[st]|raccourci[st]?)\b/i;
+const LONGER = /\b(?:longer|more time|extend|lengthen|extra time|plus long|plus de temps|rallonge|prolonge)\b/i;
+
+/**
+ * Reads relative edits to an existing plan: "make the second activity shorter and give
+ * more time to the first one" -> [{index: 2, delta: -30}, {index: 1, delta: +30}].
+ * An explicit amount ("by 45 minutes", "by an hour") replaces the default step of 30 minutes.
+ */
+export function parseResizeRequests(text: string): Array<{ index: number; delta_minutes: number }> {
+  const requests: Array<{ index: number; delta_minutes: number }> = [];
+  for (const clause of text.split(/\s+(?:and|et|then|puis)\s+|[,;]/i)) {
+    const ordinal = ORDINALS.find(([pattern]) => pattern.test(clause));
+    const index = ordinal ? ordinal[1] : (/\blast\b|\bderni[èe]re?\b/i.test(clause) ? -1 : 0);
+    const direction = SHORTER.test(clause) ? -1 : LONGER.test(clause) ? 1 : 0;
+    if (!index || !direction) continue;
+    const amount = clause.match(/\bby\s+(?:an?\s+|une?\s+)?(\d+)?\s*(hours?|hrs?|heures?|minutes?|mins?)/i) || clause.match(/\bde\s+(\d+)\s*(heures?|minutes?)/i);
+    let step = 30;
+    if (amount) {
+      const value = amount[1] ? Number(amount[1]) : 1;
+      step = /^h/i.test(amount[2]) ? value * 60 : value;
+    }
+    requests.push({ index, delta_minutes: direction * step });
+  }
+  return requests;
+}
 
 function timelineText(plan: Plan, input: AgentInput): string {
   const blocks = plan.timeline || [];
@@ -266,7 +300,12 @@ export class PlanningAgent {
   private async retrieve(input: AgentInput): Promise<AgentResult> {
     const { lang } = input;
     const date = input.action.entities.date;
-    const result = await input.tools.execute('get_study_plan', { ...(date ? { date } : {}) }, input.toolCtx);
+    // With no date given, "my plan" / "that schedule" is the plan this conversation last handled.
+    const lastId = input.ctx.state.last_refs.plan?.id;
+    const lastStillExists = lastId ? dbService.getPlans(input.userId).some(p => p.id === lastId) : false;
+    const result = await input.tools.execute('get_study_plan', {
+      ...(date ? { date } : lastStillExists ? { plan_id: lastId } : {})
+    }, input.toolCtx);
     if (!result.ok) {
       return failure(AGENT, 'retrieve_plan', L(lang, 'I couldn\'t read your plans just now.', 'Je n\'ai pas pu lire tes plans pour le moment.'), [result]);
     }
@@ -278,6 +317,24 @@ export class PlanningAgent {
             `Tu n'as pas de plan enregistré pour ${formatDateLabel(date, input.ctx.now.date, lang)}. Tu veux que j'en construise un ?`)
         : L(lang, 'You don\'t have any saved plan yet. Tell me what you need to get done and I\'ll organise it.',
             'Tu n\'as pas encore de plan enregistré. Dis-moi ce que tu as à faire et je l\'organise.');
+    } else if (input.action.entities.query === 'explain' || EXPLAIN_WORDS.test(input.text)) {
+      // "Why did you suggest that schedule?" is answered from the reasons stored with the
+      // plan when it was built. No new plan is generated.
+      const reasons: string[] = Array.isArray((plan as any).rationale) ? (plan as any).rationale : [];
+      const head = L(lang,
+        `Here's the reasoning behind your plan for ${formatDateLabel(plan.date, input.ctx.now.date, lang)}:`,
+        `Voici le raisonnement derrière ton plan pour ${formatDateLabel(plan.date, input.ctx.now.date, lang)} :`);
+      const body = reasons.length
+        ? reasons.map(r => input.channel === 'voice' ? r : `- ${r}`).join(input.channel === 'voice' ? ' ' : '\n')
+        : L(lang, 'It follows the order and durations you gave me, around the events already in your calendar.',
+            'Il suit l\'ordre et les durées que tu m\'as donnés, autour des événements déjà dans ton agenda.');
+      summary = `${head}${input.channel === 'voice' ? ' ' : '\n'}${body}`;
+      return {
+        agent: AGENT, intent: 'retrieve_plan', outcome: 'answered', toolResults: [result], summary,
+        facts: { date: plan.date, reasons, blocks: (plan.timeline || []).map(b => ({ time: b.time, title: b.title })), question: input.text },
+        synthesize: true,
+        legacy: legacyResult('PLANNING', 'Planning', 'READ', true, summary, plan)
+      };
     } else {
       summary = L(lang, `Your plan for ${formatDateLabel(plan.date, input.ctx.now.date, lang)}:`, `Ton plan pour ${formatDateLabel(plan.date, input.ctx.now.date, lang)} :`)
         + (input.channel === 'voice' ? ' ' : '\n') + timelineText(plan, input);
@@ -318,6 +375,13 @@ export class PlanningAgent {
         ...(t.priority ? { priority: t.priority } : {})
       }));
     }
+
+    // Relative edits by position: "make the second activity shorter…".
+    const workBlocks = (plan.timeline || []).filter(b => !/break|pause/i.test(b.title)).length;
+    const resize = parseResizeRequests(input.text)
+      .map(r => ({ index: r.index === -1 ? workBlocks : r.index, delta_minutes: r.delta_minutes }))
+      .filter(r => r.index >= 1);
+    if (resize.length > 0) change.resize = resize;
 
     if (Object.keys(change).length === 0) {
       return clarification(AGENT, input, {

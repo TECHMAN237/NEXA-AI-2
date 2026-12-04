@@ -6,6 +6,7 @@ import type { ConversationState } from '../orchestration/types.js';
 import { conversationStateStore } from './ConversationStateStore.js';
 import { summaryStore } from './ConversationSummary.js';
 import { rankByRelevance } from './relevance.js';
+import { selectWindow } from './window.js';
 import { addDays, getZonedNow, resolveTimezone, ZonedNow } from '../utils/timezone.js';
 
 /**
@@ -81,8 +82,7 @@ export function resolveUserTimezone(userId: string, clientTimezone?: string): st
 export function buildTurnContext(userId: string, clientTimezone?: string, now: Date = new Date()): TurnContext {
   const conversation = dbService.getOrCreateConversation(userId);
   const allMessages = dbService.getMessagesForUser(userId, conversation.id);
-  const windowSize = getAIConfig().memory.shortTermMessages;
-  const historyMessages = allMessages.slice(-windowSize);
+  const historyMessages = selectWindow(allMessages);
 
   const timezone = resolveUserTimezone(userId, clientTimezone);
   const profileRow = dbService.getProfile(userId) as any;

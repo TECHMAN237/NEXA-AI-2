@@ -21,11 +21,22 @@ export interface AgentInput {
   channel: 'chat' | 'voice';
   /** The pending question this turn answers, if any (already merged into action.entities). */
   pending: PendingAction | null;
+  /** Turn counter; used only to vary the wording of confirmations from one turn to the next. */
+  variant?: number;
 }
 
 /** Picks the English or French wording. */
 export function L(lang: TemplateLang, en: string, fr: string): string {
   return lang === 'fr' ? fr : en;
+}
+
+/**
+ * Chooses one of several equivalent phrasings, rotating with the turn counter, so three
+ * reminders in a row are not confirmed with the same sentence three times. Every option
+ * must state the same verified facts.
+ */
+export function vary<T>(input: Pick<AgentInput, 'variant'>, options: T[]): T {
+  return options[Math.abs(input.variant || 0) % options.length];
 }
 
 export function when(date: string, time: string | undefined, input: Pick<AgentInput, 'ctx' | 'lang'>): string {

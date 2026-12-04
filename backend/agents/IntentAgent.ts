@@ -7,6 +7,7 @@ import {
 } from '../orchestration/types.js';
 import type { RequestTrace } from '../observability/RequestTrace.js';
 import { TurnContext, UNTRUSTED_DATA_RULE, wrapUntrusted } from '../memory/ContextManager.js';
+import { topicTracker } from '../memory/TopicTracker.js';
 import { extractExplicitDateFromText } from '../utils/reminderParser.js';
 import { extractTimeFromText } from '../utils/timeUtils.js';
 import { isClockTime, isIsoDate, ZonedNow } from '../utils/timezone.js';
@@ -220,6 +221,8 @@ function buildClassifierInput(userId: string, message: string, ctx: TurnContext)
   if (ctx.state.open_question?.type === 'offer') {
     stateLines.push(`- Xena's previous reply OFFERED to do something: "${ctx.state.open_question.text}"`);
   }
+  // Active topic, topics the student may return to, and what the discussion is about.
+  stateLines.push(...topicTracker.describe(ctx.state));
 
   const recent = ctx.history.slice(-6)
     .map(m => `${m.role === 'user' ? 'Student' : 'Xena'}: ${m.content.length > 300 ? m.content.slice(0, 300) + '…' : m.content}`)

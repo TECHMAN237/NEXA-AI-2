@@ -115,7 +115,11 @@ export interface XenaAIConfig {
   };
   memory: {
     shortTermMessages: number;
+    /** Estimated-token ceiling for the short-term window (the count limit still applies). */
+    windowTokenBudget: number;
     summaryTriggerMessages: number;
+    /** Estimated tokens waiting outside the window that also trigger a summary refresh. */
+    summaryTriggerTokens: number;
     summaryMaxChars: number;
     pendingActionTtlMinutes: number;
     preferenceExtractionEnabled: boolean;
@@ -137,6 +141,8 @@ export interface XenaAIConfig {
   responseGeneration: 'auto' | 'model' | 'template';
   defaultTimezone?: string;
   rateLimitPerMinute: number;
+  /** Soft latency budget for one turn; optional model calls are skipped once most of it is spent. */
+  turnBudgetMs: number;
   turnDedupeWindowMs: number;
   debugToken?: string;
 }
@@ -238,7 +244,9 @@ function buildConfig(): XenaAIConfig {
     },
     memory: {
       shortTermMessages: envInt('XENA_CONTEXT_WINDOW_MESSAGES', 12, 2, 60),
+      windowTokenBudget: envInt('XENA_CONTEXT_WINDOW_TOKENS', 3000, 200, 100000),
       summaryTriggerMessages: envInt('XENA_SUMMARY_TRIGGER_MESSAGES', 8, 2, 100),
+      summaryTriggerTokens: envInt('XENA_SUMMARY_TRIGGER_TOKENS', 1500, 100, 100000),
       summaryMaxChars: envInt('XENA_SUMMARY_MAX_CHARS', 2400, 400, 12000),
       pendingActionTtlMinutes: envInt('XENA_PENDING_ACTION_TTL_MINUTES', 15, 1, 240),
       preferenceExtractionEnabled: envBool('XENA_PREFERENCE_EXTRACTION', true)
@@ -257,6 +265,7 @@ function buildConfig(): XenaAIConfig {
     })(),
     defaultTimezone: env('XENA_DEFAULT_TIMEZONE'),
     rateLimitPerMinute: envInt('XENA_CHAT_RATE_LIMIT_PER_MINUTE', 40, 0, 100000),
+    turnBudgetMs: envInt('XENA_TURN_BUDGET_MS', 12000, 1000, 600000),
     turnDedupeWindowMs: envInt('XENA_TURN_DEDUPE_WINDOW_MS', 20000, 0, 600000),
     debugToken: env('XENA_DEBUG_TOKEN')
   };

@@ -5,8 +5,11 @@ import { ModelRouter } from './ModelRouter.js';
 import { agentRegistry } from './AgentRegistry.js';
 import {
   ActionRequest, AgentName, AgentResult, INTENT_TO_AGENT, IntentEntities, IntentName, IntentResult,
-  LegacyActionResult, PendingAction, TurnInput, TurnResult
+  LegacyActionResult, PendingAction, TopicThread, TurnInput, TurnResult
 } from './types.js';
+import { topicTracker } from '../memory/TopicTracker.js';
+import { assessComplexity, ComplexityAssessment } from './complexity.js';
+import { validateAgentResult } from './AgentContracts.js';
 import { RequestTrace, TurnDecision } from '../observability/RequestTrace.js';
 import { createToolRegistry, ToolRegistry, ToolContext } from '../tools/index.js';
 import { buildTurnContext, TurnContext } from '../memory/ContextManager.js';
@@ -246,6 +249,52 @@ export class CentralOrchestrator {
     }
   }
 
+  /**
+   * Runs an agent under its contract: a hard time limit, no exception escaping, and an
+   * output that is validated before the orchestrator relies on it.
+   */
+  private async runAgentUnderContract(
+    agent: AgentName, input: AgentInput, trace: RequestTrace, complexity: IntentResult['complexity'], signal?: AbortSignal
+  ): Promise<AgentResult> {
+    const definition = agentRegistry.get(agent);
+    const intent = input.action.intent;
+    const stopped = (summary: string, verified: AgentResult['toolResults'] = []): AgentResult =>
+      ({ agent, intent, outcome: 'failed', toolResults: verified, summary });
+
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`agent_timeout:${agent}`)), definition.timeoutMs);
+      timer.unref?.();
+    });
+
+    let result: AgentResult;
+    try {
+      result = await Promise.race([this.runAgent(agent, input, trace, complexity, signal), timeout]);
+    } catch (err: any) {
+      const timedOut = String(err?.message || '').startsWith('agent_timeout:');
+      trace.note(timedOut ? `agent_timeout:${agent}` : `agent_error:${agent}`);
+      if (!timedOut) console.error(`[ORCHESTRATOR] agent "${agent}" failed:`, err);
+      return stopped(L(input.lang,
+        'I couldn\'t finish that, so I stopped. Please check your items before trying again.',
+        'Je n\'ai pas pu terminer, alors je me suis arrêtée. Vérifie tes éléments avant de réessayer.'));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const violations = validateAgentResult(result, agent, intent);
+    if (violations.length > 0) {
+      trace.note(`contract_violation:${agent}:${[...new Set(violations.map(v => v.rule))].join('+')}`);
+      console.error(`[ORCHESTRATOR] agent "${agent}" broke its output contract:`, violations);
+      // Tool results are produced by the registry, not by the agent, so the successful
+      // ones are still facts worth reporting.
+      const verified = Array.isArray((result as any)?.toolResults) ? (result as AgentResult).toolResults.filter(t => t && t.ok === true && agentRegistry.canUseTool(agent, t.tool)) : [];
+      return stopped(L(input.lang,
+        'Something went wrong while I was handling that, so I stopped. Please check your items.',
+        'Un problème est survenu pendant le traitement, alors je me suis arrêtée. Vérifie tes éléments.'), verified);
+    }
+    return result;
+  }
+
   private persistUserMessage(conversationId: string, ctx: TurnContext, text: string, type: 'text' | 'voice' | 'system'): any {
     // A retried turn whose first attempt stored the message but never got a reply must not
     // leave the same message in the transcript twice.
@@ -264,9 +313,18 @@ export class CentralOrchestrator {
     const conversation = dbService.getOrCreateConversation(input.userId);
     const trace = new RequestTrace(input.userId, conversation.id, input.channel);
 
+    // Time to first token: the moment the student first sees something of the reply.
+    const onChunk = input.onChunk
+      ? (chunk: string) => {
+          if (trace.firstTokenMs === undefined && chunk) trace.firstTokenMs = Date.now() - trace.startedAt;
+          input.onChunk!(chunk);
+        }
+      : undefined;
+
     let ctx!: TurnContext;
     let text = input.text;
     let userMessage: any = null;
+    let complexity: ComplexityAssessment = { level: 1, signals: [] };
     let classification: IntentResult = fastPathIntent('conversation', 'en', 'not classified', 'fast_path');
     let agentName: AgentName = 'conversation';
     let gateDecision: GateDecision = 'not_applicable';
@@ -289,8 +347,10 @@ export class CentralOrchestrator {
 
       const state = ctx.state;
       const pendingAtStart: PendingAction | null = state.pending;
+      const turnNumber = (state.turn_count || 0) + 1;
       let consumedPending = false;
       let continuing = false;
+      let parkPending: PendingAction | null = null;
       let reply: { text: string } | null = null;
 
       // An offer Xena made in its previous reply is open for this one message only.
@@ -314,7 +374,7 @@ export class CentralOrchestrator {
           recentHistory: ctx.historyMessages.slice(-6)
         });
         reply = { text: answer };
-        if (input.generateReply !== false) input.onChunk?.(answer);
+        if (input.generateReply !== false) onChunk?.(answer);
       }
 
       // ---- Fast path 2: yes / no to a pending offer or confirmation ---------------------
@@ -327,7 +387,7 @@ export class CentralOrchestrator {
         const lang = templateLang(state.language);
         const answer = L(lang, 'No problem — I\'ve left everything as it is.', 'Pas de souci — je n\'ai rien changé.');
         reply = { text: answer };
-        if (input.generateReply !== false) input.onChunk?.(answer);
+        if (input.generateReply !== false) onChunk?.(answer);
       } else if (!reply && pendingAtStart && pendingAtStart.kind !== 'clarification' && isAffirmation(text)) {
         reasons.push('fast_path:pending_confirmed');
         consumedPending = true;
@@ -368,8 +428,10 @@ export class CentralOrchestrator {
           explicit = pendingAtStart.kind === 'clarification' ? true : (explicit || /^\s*(?:yes|yeah|yep|sure|ok|okay|oui|d'accord)\b/i.test(text));
           reasons.push('pending:continued');
         } else if (pendingAtStart && !CONVERSATIONAL.has(intent)) {
-          // A new request supersedes the open question.
+          // A new request takes over. An unfinished one is not thrown away: it is parked on
+          // its topic thread and comes back if the student returns to it.
           consumedPending = true;
+          if (pendingAtStart.kind === 'clarification') parkPending = pendingAtStart;
           reasons.push('pending:superseded_by_new_request');
         } else if (pendingAtStart && pendingAtStart.kind !== 'clarification') {
           // An offer is only open for the very next message. If the student moved on, it
@@ -383,14 +445,39 @@ export class CentralOrchestrator {
       // Whatever the student answered, the conversational offer is now spent.
       state.open_question = null;
 
-      // ---- Authorization + delegation -----------------------------------------------------
       const lang: TemplateLang = templateLang(classification.language || state.language);
+      let offer: { description: string; question: string } | undefined;
+      let pendingNext: PendingAction | null | undefined;
+
+      // ---- Topic threads (digressions, returns) ------------------------------------------
+      let resumedTopic: TopicThread | undefined;
+      if (!reply) {
+        const topicUpdate = topicTracker.update(state, { text, classification, turn: turnNumber, parkPending });
+        if (topicUpdate.shift !== 'continue') reasons.push(`topic:${topicUpdate.shift}`);
+        resumedTopic = topicUpdate.resumed;
+        if (topicUpdate.resumedPending && primary && CONVERSATIONAL.has(primary.intent)) {
+          // "Back to my reminder": the unfinished request returns with its open question.
+          const restored = topicUpdate.resumedPending;
+          pendingNext = restored;
+          effectiveIntent = 'clarification_required';
+          agentName = INTENT_TO_AGENT[restored.intent];
+          gateDecision = 'needs_clarification';
+          reasons.push('pending:restored_from_topic');
+          const answer = L(lang, `Sure, back to that. ${restored.question}`, `D'accord, on y revient. ${restored.question}`);
+          reply = { text: answer };
+          if (input.generateReply !== false) onChunk?.(answer);
+        }
+      }
+
+      // ---- Complexity (drives model selection) -------------------------------------------
+      complexity = assessComplexity(text, classification, state, Boolean(resumedTopic));
+      // Planning treats level 3+ as needing the advanced-reasoning model.
+      const planningComplexity: IntentResult['complexity'] = complexity.level >= 3 ? 'complex' : classification.complexity;
+
+      // ---- Authorization + delegation -----------------------------------------------------
       const actions: ActionRequest[] = [];
       if (primary && !CONVERSATIONAL.has(primary.intent)) actions.push(primary);
       if (!continuing) actions.push(...classification.additionalActions.filter(a => !CONVERSATIONAL.has(a.intent)));
-
-      let offer: { description: string; question: string } | undefined;
-      let pendingNext: PendingAction | null | undefined;
 
       if (!reply && actions.length > 0) {
         effectiveIntent = actions[0].intent;
@@ -430,7 +517,7 @@ export class CentralOrchestrator {
             now: ctx.now,
             trace
           };
-          const result = await this.runAgent(agent, {
+          const result = await this.runAgentUnderContract(agent, {
             userId: input.userId,
             text,
             action,
@@ -439,8 +526,9 @@ export class CentralOrchestrator {
             tools: this.tools,
             lang,
             channel: input.channel,
-            pending: continuing && index === 0 ? pendingAtStart : null
-          }, trace, classification.complexity, input.signal);
+            pending: continuing && index === 0 ? pendingAtStart : null,
+            variant: turnNumber
+          }, trace, planningComplexity, input.signal);
           results.push(result);
           if (result.outcome === 'needs_clarification' && index === 0) gateDecision = 'needs_clarification';
         }
@@ -466,7 +554,15 @@ export class CentralOrchestrator {
       if (pendingNext !== undefined) state.pending = pendingNext;
       else if (consumedPending) state.pending = null;
       state.language = classification.language || state.language;
-      state.turn_count = (state.turn_count || 0) + 1;
+      state.turn_count = turnNumber;
+
+      // What the discussion is about now: named records just handled, subject codes, dates.
+      topicTracker.trackFocus(state, {
+        text, classification, turn: turnNumber,
+        recordTitles: results.flatMap(r => r.toolResults)
+          .map(t => t.ok ? (t.data?.reminder?.title || t.data?.event?.title || t.data?.item?.title) : undefined)
+          .filter((title): title is string => typeof title === 'string')
+      });
 
       // ---- Response generation ----------------------------------------------------------
       const wantsReply = input.generateReply !== false;
@@ -478,11 +574,11 @@ export class CentralOrchestrator {
         effectiveIntent = classification.intent;
         if (classification.intent === 'clarification_required' && classification.clarificationQuestion) {
           replyText = classification.clarificationQuestion;
-          if (wantsReply) input.onChunk?.(replyText);
+          if (wantsReply) onChunk?.(replyText);
         } else if (wantsReply) {
           const answer = await trace.time('response_generation', () => this.conversationAgent.respond({
             userId: input.userId, text, ctx, intent: classification, channel: input.channel,
-            onChunk: input.onChunk, trace, signal: input.signal
+            onChunk, trace, signal: input.signal, resumedTopic, complexity
           }));
           replyText = answer.text;
           if (answer.degraded) status = 'degraded';
@@ -496,14 +592,18 @@ export class CentralOrchestrator {
         // Xena noticed something it could do but was not asked: answer naturally, then ask.
         const answer = await trace.time('response_generation', () => this.conversationAgent.respond({
           userId: input.userId, text, ctx, intent: classification, channel: input.channel,
-          onChunk: input.onChunk, trace, signal: input.signal, offer
+          onChunk, trace, signal: input.signal, offer, complexity
         }));
         replyText = answer.text;
         if (answer.degraded) status = 'degraded';
       } else if (wantsReply) {
         const composed = await trace.time('response_generation', () => this.responseAgent.compose({
           results, userText: text, language: classification.language, channel: input.channel,
-          onChunk: input.onChunk, trace, signal: input.signal
+          onChunk, trace, signal: input.signal,
+          // Latency budget: when the turn has already used most of its time, the verified
+          // summary is sent as-is rather than spending another model call on phrasing.
+          overBudget: Date.now() - trace.startedAt > config.turnBudgetMs * 0.6,
+          variant: turnNumber
         }));
         replyText = composed.text;
       } else {
@@ -521,7 +621,7 @@ export class CentralOrchestrator {
         : L(lang,
             'Something went wrong on my side and I couldn\'t finish that. Nothing was changed — please try again.',
             'Un problème est survenu de mon côté et je n\'ai pas pu terminer. Rien n\'a été modifié — réessaie, s\'il te plaît.');
-      if (input.generateReply !== false) input.onChunk?.(replyText);
+      if (input.generateReply !== false) onChunk?.(replyText);
     }
 
     // ---- Persistence + continuity ---------------------------------------------------------
@@ -544,6 +644,8 @@ export class CentralOrchestrator {
       agent: agentName,
       gate: gateDecision,
       complexity: classification.complexity,
+      complexity_level: complexity.level,
+      complexity_signals: complexity.signals,
       language: classification.language,
       reasons: [...reasons, ...trace.notes]
     };
