@@ -30,7 +30,8 @@ export class ReminderController {
         sound_enabled,
         sound_name,
         voice_speed,
-        voice_name
+        voice_name,
+        notification_offsets_minutes
       } = req.body;
       if (!title) {
         return res.status(400).json({ error: 'Title is required' });
@@ -51,8 +52,9 @@ export class ReminderController {
         sound_enabled,
         sound_name,
         voice_speed,
-        voice_name
-      });
+        voice_name,
+        ...(Array.isArray(notification_offsets_minutes) ? { notification_offsets_minutes } : {})
+      } as any);
       res.status(201).json(reminder);
     } catch (e: any) {
       res.status(500).json({ error: e.message || 'Internal Server Error' });

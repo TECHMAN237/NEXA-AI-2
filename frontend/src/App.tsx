@@ -28,7 +28,7 @@ import FullChatView from './components/FullChatView.js';
 import LanguageView from './components/LanguageView.js';
 import AboutView from './components/AboutView.js';
 import TeamView from './components/TeamView.js';
-import { getApiUrl, apiFetch } from './config/api.js';
+import { getApiUrl, apiFetch, chatTurnHints } from './config/api.js';
 import AuthLayout from './components/AuthLayout.js';
 import { speakHumanVoice } from './utils/voiceUtils.js';
 
@@ -73,6 +73,7 @@ export default function App() {
   const [activityCount, setActivityCount] = useState<number>(5);
   const [reminderToEdit, setReminderToEdit] = useState<Reminder | null>(null);
   const [activeTriggeredReminder, setActiveTriggeredReminder] = useState<Reminder | null>(null);
+  const [inboxNotices, setInboxNotices] = useState<Array<{ id: string; title: string; body: string }>>([]);
   
   // Custom toast notification state
   const [toasts, setToasts] = useState<Array<{ id: string; text: string; type: string }>>([]);
@@ -346,6 +347,53 @@ export default function App() {
     return () => clearInterval(interval);
   }, [reminders]);
 
+  // Scheduled-notification inbox: advance notices for reminders ("in 30 minutes"), event
+  // notices ("in 3 days", "today") and reminders that fired while the app was closed are
+  // delivered by the backend notification worker and collected here.
+  useEffect(() => {
+    let cancelled = false;
+
+    const checkInbox = async () => {
+      try {
+        const res = await fetch(getApiUrl('/api/notifications/pending'));
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) return;
+        const pending = await res.json();
+        if (cancelled || !Array.isArray(pending) || pending.length === 0) return;
+
+        setInboxNotices(prev => {
+          const known = new Set(prev.map(n => n.id));
+          const fresh = pending.filter((n: any) => n && n.id && !known.has(n.id));
+          return fresh.length > 0 ? [...prev, ...fresh].slice(-5) : prev;
+        });
+        playAlertSound('default');
+
+        // Also raise a system notification when the student has already allowed them.
+        try {
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            for (const n of pending) new Notification(n.title, { body: n.body, tag: n.id });
+          }
+        } catch { /* system notifications are optional */ }
+
+        await fetch(getApiUrl('/api/notifications/ack'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: pending.map((n: any) => n.id) })
+        });
+        fetchData();
+      } catch {
+        // The inbox is best-effort: a failed poll is simply retried on the next tick.
+      }
+    };
+
+    checkInbox();
+    const interval = setInterval(checkInbox, 20000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
   // Navigations routing map
   const renderCurrentView = () => {
     switch (activeView) {
@@ -551,7 +599,7 @@ export default function App() {
       const res = await fetch(getApiUrl('/api/chat/message'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, type: 'text' })
+        body: JSON.stringify({ text, type: 'text', ...chatTurnHints() })
       });
 
       if (res.ok) {
@@ -938,6 +986,31 @@ export default function App() {
       <footer className="w-full py-4 text-center text-[10px] text-gray-600 font-mono">
         <p>STEEVEZALI INC • XENA AI SECURITY PROTOCOLS ENCRYPTED</p>
       </footer>
+
+      {/* Scheduled notification inbox (advance reminder notices, event notices) */}
+      {inboxNotices.length > 0 && (
+        <div className="fixed top-4 right-4 z-40 w-[min(92vw,360px)] space-y-2" role="status" aria-live="polite">
+          {inboxNotices.map(notice => (
+            <div
+              key={notice.id}
+              className="bg-[#0E131F] border border-cyan-500/60 rounded-xl p-3 shadow-[0_0_24px_rgba(0,229,255,0.2)] text-white flex items-start gap-3"
+            >
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-semibold break-words">{notice.title}</p>
+                {notice.body && <p className="text-xs text-gray-400 mt-1 break-words">{notice.body}</p>}
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={() => setInboxNotices(prev => prev.filter(n => n.id !== notice.id))}
+                className="text-gray-400 hover:text-white text-sm leading-none px-1"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Global Real-time Reminder Trigger Notification Modal Overlay */}
       <AnimatePresence>

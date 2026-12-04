@@ -1021,7 +1021,7 @@ export function parseRuleBasedIntent(cleanText: string): IntentClassification | 
           date: dateInfo.isExplicit ? dateInfo.date : undefined
         }
       }],
-      extractedData: { query: cleanText, date: dateInfo.isExplicit ? dateInfo.date : undefined },
+      extractedData: { query: cleanText, date: dateInfo.isExplicit ? (dateInfo.date ?? undefined) : undefined },
       explanation: `Querying existing events for "${cleanText}".`
     };
   }

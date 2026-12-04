@@ -28,8 +28,15 @@ export class ReminderRepositoryImpl implements ReminderRepository {
       sound_enabled: data.sound_enabled !== undefined ? data.sound_enabled : true,
       sound_name: data.sound_name || 'default',
       voice_speed: data.voice_speed !== undefined ? data.voice_speed : 1.0,
-      voice_name: data.voice_name || 'default'
-    });
+      voice_name: data.voice_name || 'default',
+      // Optional fields that must survive creation: the link to the record a reminder was
+      // derived from, an absolute fire instant, and custom notification lead times.
+      ...((data as any).source_id ? { source_id: (data as any).source_id } : {}),
+      ...((data as any).scheduled_at ? { scheduled_at: (data as any).scheduled_at } : {}),
+      ...(Array.isArray((data as any).notification_offsets_minutes)
+        ? { notification_offsets_minutes: (data as any).notification_offsets_minutes }
+        : {})
+    } as any);
   }
 
   async update(userId: string, id: string, data: Partial<Reminder>): Promise<Reminder | null> {
