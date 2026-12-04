@@ -439,7 +439,16 @@ initDb();
  */
 let readCache: { mtimeMs: number; size: number; data: Schema } | null = null;
 
+/**
+ * Write batching (see `dbService.batch`). While a batch is open, writes stay in memory and
+ * reads see them; the file is written once, when the outermost batch closes. A batch is a
+ * synchronous section, so no other request can run inside it.
+ */
+let batchDepth = 0;
+let batchDb: Schema | null = null;
+
 function readDb(): Schema {
+  if (batchDepth > 0 && batchDb) return structuredClone(batchDb);
   try {
     const stat = fs.statSync(DB_FILE);
     if (readCache && readCache.mtimeMs === stat.mtimeMs && readCache.size === stat.size) {
@@ -470,6 +479,15 @@ function readDb(): Schema {
 }
 
 function writeDb(db: Schema) {
+  if (batchDepth > 0) {
+    // The caller may keep using (and changing) the object it passed in: keep our own copy.
+    batchDb = structuredClone(db);
+    return;
+  }
+  persistDb(db);
+}
+
+function persistDb(db: Schema) {
   readCache = null;
   // Write-then-rename so a crash mid-write can never leave a truncated db.json behind.
   const tmpFile = `${DB_FILE}.${process.pid}.tmp`;
@@ -515,6 +533,33 @@ export const dbService = {
     const result = fn(db);
     writeDb(db);
     return result;
+  },
+
+  /**
+   * Runs a SYNCHRONOUS section in which every write is held in memory and the store is
+   * written to disk once, when the section ends. Reads inside the section see its writes.
+   *
+   * Each write rewrites the whole JSON file, so an operation that touches three collections
+   * (the record, its notification schedule, the activity log) used to cost three file
+   * writes; it now costs one. Durability is unchanged: when `batch` returns, everything is
+   * on disk. If `fn` throws, what it wrote before throwing is still persisted — exactly
+   * what happened when each write went to disk on its own.
+   *
+   * If `fn` returns a Promise, only its synchronous beginning is batched; whatever it
+   * writes after its first `await` goes to disk directly.
+   */
+  batch: <T>(fn: () => T): T => {
+    batchDepth++;
+    try {
+      return fn();
+    } finally {
+      batchDepth--;
+      if (batchDepth === 0 && batchDb) {
+        const pending = batchDb;
+        batchDb = null;
+        persistDb(pending);
+      }
+    }
   },
 
   getMessagesForUser: (userId: string, conversationId: string): Message[] => {
@@ -1171,8 +1216,9 @@ export const dbService = {
   // Notification History / Activities
   getNotificationHistory: (userId: string): any[] => {
     const db = readDb();
-    // Return or default to empty if not existing in old DB files
-    return db.notification_history || [];
+    // Only this student's activity. (This used to return every user's rows: the argument
+    // was ignored, so one student's activity log could be read by another.)
+    return (db.notification_history || []).filter(item => item.user_id === userId);
   },
 
   createNotificationHistory: (userId: string, item: { type: string; title: string; description: string; source_id?: string; status: string; metadata?: any }): any => {

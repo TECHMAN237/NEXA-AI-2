@@ -6,6 +6,7 @@ import type { TurnContext } from '../memory/ContextManager.js';
 import { buildPending } from '../memory/ConversationStateStore.js';
 import { relevanceScore } from '../memory/relevance.js';
 import { normalizeText } from '../tools/shared.js';
+import { foldAccents } from '../utils/textFold.js';
 import { TemplateLang, formatDateLabel, formatTimeLabel } from './language.js';
 
 export interface AgentInput {
@@ -108,12 +109,18 @@ export type Resolution =
   | { status: 'ambiguous'; options: Candidate[] }
   | { status: 'none' };
 
+// Position words, tested on accent-folded text. An ordinal ("second", "2nd") counts anywhere.
+// A cardinal ("one", "two", "1") counts only when it is the whole answer, optionally after
+// "number"/"option": in "the mathematics one", "one" is a pronoun, not a position.
+const position = (ordinal: string, cardinal: string): RegExp =>
+  new RegExp(`\\b(?:${ordinal})\\b|^\\s*(?:(?:the\\s+)?(?:number|option|numero|no\\.?|#|le|la)\\s*)?(?:${cardinal})\\s*[.)!]?\\s*$`, 'i');
+
 const ORDINALS: Array<[RegExp, number]> = [
-  [/\b(?:first|1st|premier|premi[èe]re|one|un|une)\b|^\s*1\s*[.)]?\s*$/i, 0],
-  [/\b(?:second|2nd|deuxi[èe]me|two|deux)\b|^\s*2\s*[.)]?\s*$/i, 1],
-  [/\b(?:third|3rd|troisi[èe]me|three|trois)\b|^\s*3\s*[.)]?\s*$/i, 2],
-  [/\b(?:fourth|4th|quatri[èe]me|four|quatre)\b|^\s*4\s*[.)]?\s*$/i, 3],
-  [/\b(?:fifth|5th|cinqui[èe]me|five|cinq)\b|^\s*5\s*[.)]?\s*$/i, 4]
+  [position('first|1st|premier|premiere|1er|1ere', '1|one|un|une'), 0],
+  [position('second|2nd|deuxieme|seconde|2e|2eme', '2|two|deux'), 1],
+  [position('third|3rd|troisieme|3e|3eme', '3|three|trois'), 2],
+  [position('fourth|4th|quatrieme|4e|4eme', '4|four|quatre'), 3],
+  [position('fifth|5th|cinquieme|5e|5eme', '5|five|cinq'), 4]
 ];
 
 function titleScore(wanted: string, title: string): number {
@@ -121,7 +128,10 @@ function titleScore(wanted: string, title: string): number {
   const b = normalizeText(title);
   if (!a || !b) return 0;
   if (a === b) return 1;
-  if (b.includes(a) || a.includes(b)) return 0.9;
+  // A number in a name distinguishes: "chapter 3" is not "chapter 5", nor "chapter 30".
+  const titleNumbers = new Set(b.match(/\b\d+\b/g) || []);
+  if (!(a.match(/\b\d+\b/g) || []).every(n => titleNumbers.has(n))) return Math.min(0.4, relevanceScore(wanted, title) * 0.4);
+  if (` ${b} `.includes(` ${a} `) || ` ${a} `.includes(` ${b} `)) return 0.9;
   return relevanceScore(wanted, title);
 }
 
@@ -147,11 +157,12 @@ export function resolveTarget(params: {
   // 2. The student is answering "which one?".
   if (pending?.options && pending.options.length > 0) {
     const options = pending.options.map(o => byId.get(o.id)).filter((c): c is Candidate => Boolean(c));
-    if (/\b(?:last|dernier|derni[èe]re)\b/i.test(params.text) && options.length) {
+    const said = foldAccents(params.text);
+    if (/\b(?:last|dernier|derniere)\b/i.test(said) && options.length) {
       return { status: 'found', candidate: options[options.length - 1], via: 'option' };
     }
     for (const [pattern, index] of ORDINALS) {
-      if (pattern.test(params.text) && options[index]) return { status: 'found', candidate: options[index], via: 'option' };
+      if (pattern.test(said) && options[index]) return { status: 'found', candidate: options[index], via: 'option' };
     }
     const scored = options.map(c => ({ c, score: Math.max(titleScore(params.text, c.title), entities.targetTitle ? titleScore(entities.targetTitle, c.title) : 0) }))
       .sort((a, b) => b.score - a.score);

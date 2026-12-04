@@ -95,8 +95,8 @@ export function buildPending(params: {
   };
 }
 
-export function rememberRecord(state: ConversationState, kind: RecordKind, id: string): void {
-  state.last_refs[kind] = { id, at: new Date().toISOString() };
+export function rememberRecord(state: ConversationState, kind: RecordKind, id: string, turn?: number): void {
+  state.last_refs[kind] = { id, at: new Date().toISOString(), ...(turn !== undefined ? { turn } : {}) };
   state.last_kind = kind;
 }
 

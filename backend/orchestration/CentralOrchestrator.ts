@@ -27,7 +27,10 @@ import { eventAgent } from '../agents/EventAgent.js';
 import { vaultAgent } from '../agents/VaultAgent.js';
 import { studyTrackingAgent } from '../agents/StudyTrackingAgent.js';
 import { AgentInput, L, mergeEntities, when } from '../agents/shared.js';
-import { detectOfferInReply, isAffirmation, isNegation, startsWithAffirmation } from '../agents/intentHeuristics.js';
+import {
+  detectOfferInReply, handledInPreviousTurn, heuristicClassify, isAffirmation, isBareWhenExpression, isNegation,
+  startsWithAffirmation
+} from '../agents/intentHeuristics.js';
 import { authorizeAction } from './ActionPolicy.js';
 import { TemplateLang, templateLang } from '../agents/language.js';
 
@@ -362,10 +365,17 @@ export class CentralOrchestrator {
       // reply or as a stored offer/confirmation — possibly adding or changing details.
       const pendingOfferOpen = pendingAtStart !== null && pendingAtStart.kind !== 'clarification';
       const acceptedOffer = startsWithAffirmation(text) && (Boolean(openOffer) || pendingOfferOpen);
+      // "At 8 PM", said right after Xena registered an event: nothing but a time, and nothing
+      // else it could be about. Evaluated before this turn changes the state.
+      const refinesLastRecord = !pendingAtStart && handledInPreviousTurn(state) && isBareWhenExpression(text);
 
       // ---- Fast path 1: authoritative identity / capability answers ---------------------
+      // The identity handler matches loosely ("Qu'est-ce que je t'ai demandé de retenir ?"
+      // looked like "what are you?"). A message the command grammar recognises as being about
+      // the student's own records is never answered with Xena's self-description.
       const identity = classifyIdentityOrCapability(text, ctx.historyMessages.slice(-6));
-      if (identity.isMatch) {
+      const aboutRecords = identity.isMatch && !CONVERSATIONAL.has(heuristicClassify(text, state, ctx.now).intent);
+      if (identity.isMatch && !aboutRecords) {
         reasons.push('fast_path:identity_or_capability');
         classification = fastPathIntent('general_question', state.language || 'en', 'Question about Xena itself.', 'fast_path');
         effectiveIntent = 'general_question';
@@ -486,7 +496,7 @@ export class CentralOrchestrator {
 
         for (let index = 0; index < actions.length; index++) {
           const action = actions[index];
-          const verdict = authorizeAction({ action, classification, text, continuing, acceptedOffer });
+          const verdict = authorizeAction({ action, classification, text, continuing, acceptedOffer, refinesLastRecord });
           if (index === 0) gateDecision = verdict.decision;
           reasons.push(verdict.rule);
 
@@ -543,7 +553,7 @@ export class CentralOrchestrator {
             if (!toolResult.ok || !toolResult.recordId || !toolResult.recordKind) continue;
             if (toolResult.tool.startsWith('delete_')) forgetRecord(state, toolResult.recordKind, toolResult.recordId);
             else if (!toolResult.tool.startsWith('list_') && !toolResult.tool.startsWith('search_')) {
-              rememberRecord(state, toolResult.recordKind, toolResult.recordId);
+              rememberRecord(state, toolResult.recordKind, toolResult.recordId, turnNumber);
             }
           }
           if (result.pending) pendingNext = result.pending;
@@ -627,10 +637,13 @@ export class CentralOrchestrator {
     // ---- Persistence + continuity ---------------------------------------------------------
     let assistantMessage: any = null;
     try {
-      if (ctx) conversationStateStore.save(ctx.state);
-      if (replyText.trim() && input.generateReply !== false) {
-        assistantMessage = dbService.createMessage(conversation.id, { sender: 'assistant', text: replyText.trim(), type: messageType });
-      }
+      // Conversation state and Xena's reply are stored together, in one write.
+      dbService.batch(() => {
+        if (ctx) conversationStateStore.save(ctx.state);
+        if (replyText.trim() && input.generateReply !== false) {
+          assistantMessage = dbService.createMessage(conversation.id, { sender: 'assistant', text: replyText.trim(), type: messageType });
+        }
+      });
     } catch (err) {
       console.error('[ORCHESTRATOR] failed to persist turn:', err);
       status = 'error';

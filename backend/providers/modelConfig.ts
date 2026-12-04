@@ -7,10 +7,11 @@
  * Default identifiers:
  *  - Gemini defaults are the identifiers the application already shipped with
  *    (backend/server/gemini.ts) so behaviour is unchanged when nothing is configured.
- *  - Anthropic defaults are current Claude API identifiers. They are verified against the
- *    live Models API at boot (see orchestration/modelVerification.ts) and by
- *    `npm run models:verify`; an identifier the provider does not recognise is taken out
- *    of rotation instead of being called.
+ *  - Anthropic defaults are current Claude API identifiers. They are checked against the
+ *    live Models API at boot and by `npm run models:verify` (`verifyConfiguredModels` in
+ *    orchestration/index.ts). The boot check only REPORTS an identifier the provider does
+ *    not list; it does not remove it. At call time, a "model not found" answer opens that
+ *    model's circuit for an hour, so it is skipped rather than called on every request.
  */
 
 export type ProviderName = 'gemini' | 'anthropic';

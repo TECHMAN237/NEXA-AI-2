@@ -13,7 +13,8 @@ import { extractTimeFromText } from '../utils/timeUtils.js';
 import { isClockTime, isIsoDate, ZonedNow } from '../utils/timezone.js';
 import { detectLanguage } from './language.js';
 import {
-  detectDayPart, extractContinuationEntities, heuristicClassify, mayNeedClassification, spokenTimeToDigits
+  classifyCommands, detectDayPart, extractContinuationEntities, isNonAnswer, mayNeedClassification, spokenTimeToDigits,
+  unresolvedDateExpression
 } from './intentHeuristics.js';
 
 const INTENT_SYSTEM_PROMPT = `You are the Intent Detection Agent of Xena, an AI companion for students. You do not talk to the student. You read the student's CURRENT MESSAGE in its conversational context and return one JSON classification.
@@ -103,7 +104,12 @@ export function normalizeEntities(raw: RawIntentEntities, fullText: string, now:
     const resolved = extractExplicitDateFromText(dateExpression, now.wallClock);
     if (resolved.isExplicit && resolved.date) entities.date = resolved.date;
   }
-  if (!entities.date && isIsoDate(raw.date)) entities.date = raw.date;
+  // The student wrote a date that does not exist ("February 30th"): whatever date the model
+  // put in its place is its own guess. It is dropped, and Xena asks which day is meant.
+  const impossible = entities.date ? undefined
+    : unresolvedDateExpression(dateExpression || '', now.wallClock) || unresolvedDateExpression(fullText, now.wallClock);
+  if (impossible) entities.unresolvedDate = impossible;
+  else if (!entities.date && isIsoDate(raw.date)) entities.date = raw.date;
 
   const timeExpression = text(raw.time_expression);
   if (timeExpression) {
@@ -243,8 +249,13 @@ export class IntentAgent {
 
   /** Model-free classification, including answers to a pending clarification. */
   classifyOffline(message: string, ctx: TurnContext): IntentResult {
-    const result = heuristicClassify(message, ctx.state, ctx.now);
+    const result = classifyCommands(message, ctx.state, ctx.now);
     const pending = ctx.state.pending;
+    // "Hmm, let me think." answers nothing: the question stays open, and the hesitation is
+    // never taken for the title, the note or the task Xena asked about.
+    if (pending && pending.kind === 'clarification' && isNonAnswer(message)) {
+      return { ...result, intent: 'conversation', explicitActionRequested: false, entities: {}, reasoningSummary: 'A hesitation, not an answer to the pending question.' };
+    }
     if (pending && pending.kind === 'clarification') {
       const isNewCommand = result.explicitActionRequested && result.intent !== 'conversation' && result.intent !== 'general_question';
       const sameIntent = result.intent === pending.intent;

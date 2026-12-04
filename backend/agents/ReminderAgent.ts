@@ -81,9 +81,23 @@ async function create(input: AgentInput): Promise<AgentResult> {
   }
   if (!entities.time) missing.push('time');
 
+  // "February 30th" is not a day. Ask which one is meant; never fall back to today.
+  if (!entities.date && entities.unresolvedDate) {
+    const written = entities.unresolvedDate;
+    return clarification(AGENT, input, {
+      entities: { ...entities, unresolvedDate: undefined },
+      missing: [...missing.filter(m => m !== 'date'), 'date'],
+      question: L(lang, `"${written}" isn't a date on the calendar. Which day do you mean?`, `« ${written} » n'existe pas dans le calendrier. Quel jour veux-tu dire ?`),
+      legacy: legacyResult('REMINDER', 'Reminder', 'CREATE', true, '', { pending: true, missingFields: ['date'] })
+    });
+  }
+
   if (!entities.date && entities.time) {
     if (entities.time > ctx.now.time) {
       entities = { ...entities, date: ctx.now.date };
+    } else if (entities.repeat === 'daily') {
+      // "Every day at 7 AM", said after 7: the first one is simply tomorrow's. Nothing to ask.
+      entities = { ...entities, date: addDays(ctx.now.date, 1) };
     } else if (!missing.includes('title')) {
       // The time has already gone by today: propose tomorrow instead of assuming it.
       const tomorrow = addDays(ctx.now.date, 1);

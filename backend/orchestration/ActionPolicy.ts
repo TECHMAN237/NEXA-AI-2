@@ -15,7 +15,9 @@ import { ActionRequest, IntentResult, MUTATING_INTENTS } from './types.js';
  *   a. the message itself is phrased as a request ("remind me…", "register…", "delete…");
  *   b. the message answers a clarification Xena asked about a request already made;
  *   c. the student said yes to an offer Xena made (a stored pending offer, or an offer
- *      made in the conversation's previous reply).
+ *      made in the conversation's previous reply);
+ *   d. the message is nothing but a time or a date, said right after Xena created or changed
+ *      a reminder or event: it adjusts that record ("At 8 PM").
  *
  * Confidence can only take authorization away (a low-confidence request is confirmed
  * first); it can never grant it.
@@ -32,6 +34,11 @@ export interface PolicyInput {
   continuing: boolean;
   /** True when Xena's previous reply offered an action and this message begins by accepting it. */
   acceptedOffer: boolean;
+  /**
+   * True when Xena created or changed a reminder or event in the previous turn and this
+   * message is nothing but a time or a date ("At 8 PM", "On Friday").
+   */
+  refinesLastRecord?: boolean;
 }
 
 export interface PolicyVerdict {
@@ -60,6 +67,12 @@ export function authorizeAction(input: PolicyInput): PolicyVerdict {
 
   // Evidence (c): acceptance of the offer made in the previous reply.
   if (input.acceptedOffer) return { decision: 'authorized', rule: 'policy:accepted_conversational_offer' };
+
+  // Evidence (d): a bare time or date right after Xena handled a reminder or event can only
+  // be a detail of that record. It may adjust that record, and nothing else.
+  if (input.refinesLastRecord && (action.intent === 'update_reminder' || action.intent === 'update_event')) {
+    return { decision: 'authorized', rule: 'policy:refines_record_just_handled' };
+  }
 
   // The deterministic classifier only ever reports explicit when command grammar matched.
   if (classification.source === 'heuristic') return { decision: 'authorized', rule: 'policy:explicit_command_grammar' };

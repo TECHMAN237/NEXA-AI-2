@@ -21,10 +21,34 @@ const FRENCH_MARKERS = new Set([
 const ENGLISH_MARKERS = new Set([
   'the', 'and', 'you', 'my', 'me', 'is', 'are', 'to', 'for', 'of', 'in', 'on', 'at', 'what', 'when', 'how', 'why',
   'have', 'has', 'do', 'does', 'can', 'will', 'would', 'should', 'this', 'that', 'it', 'with', 'yes', 'no', 'please',
-  'thanks', 'thank', 'hello', 'hi', 'hey', 'tomorrow', 'today', 'remind', 'reminder', 'event', 'need', 'want', 'am'
+  'thanks', 'thank', 'hello', 'hi', 'hey', 'tomorrow', 'today', 'remind', 'reminder', 'event', 'need', 'want', 'am',
+  'i', 'was', 'were', 'be', 'been', 'not', 'but', 'just', 'so', 'about', 'if', 'we', 'they', 'he', 'she', 'there', 'from',
+  'by', 'um', 'uh', 'like', 'think', 'thinking', 'might', 'could', 'because', 'really', 'very', 'some', 'any', 'all',
+  'out', 'up', 'now', 'then', 'here', 'did', 'get', 'got', 'go', 'going', 'study', 'class', 'week', 'day'
 ]);
 
-/** Best-effort language guess used only when no model classification is available. */
+// Other languages written in Latin script. They are not supported by the deterministic
+// rules; recognising them matters so that such a message is sent to a model instead of
+// being read as French (which it resembles) and answered as plain conversation.
+// Words that also exist in English or French ("die", "was", "um", "come", "non", "du") are
+// left out on purpose: they would turn ordinary English or French into another language.
+const OTHER_LANGUAGE_MARKERS: Record<string, Set<string>> = {
+  es: new Set(['el', 'los', 'las', 'unos', 'unas', 'y', 'por', 'para', 'con', 'pero', 'cuando', 'donde', 'muy', 'también',
+    'hoy', 'mañana', 'tarde', 'noche', 'hola', 'gracias', 'estoy', 'tengo', 'quiero', 'necesito', 'puedes', 'recuérdame',
+    'recuerdame', 'estudiar', 'sí', 'está', 'qué', 'porque', 'tienes', 'hacer', 'del']),
+  pt: new Set(['não', 'você', 'obrigado', 'obrigada', 'amanhã', 'hoje', 'lembre', 'preciso', 'meu', 'minha', 'uma', 'às',
+    'estou', 'tenho', 'quero', 'olá', 'muito', 'fazer', 'estudar', 'isso', 'dos', 'das']),
+  de: new Set(['ich', 'und', 'der', 'das', 'nicht', 'ist', 'ein', 'eine', 'morgen', 'heute', 'bitte', 'danke', 'erinnere',
+    'mich', 'uhr', 'für', 'habe', 'muss', 'kannst', 'wie', 'wann', 'auch', 'hallo', 'lernen']),
+  it: new Set(['il', 'che', 'sono', 'domani', 'oggi', 'grazie', 'ciao', 'ricordami', 'alle', 'devo',
+    'voglio', 'puoi', 'quando', 'anche', 'molto', 'studiare', 'della', 'gli', 'questo', 'perché'])
+};
+
+/**
+ * Best-effort language guess. Used for triage (may this message need the classifier?) and
+ * when no model classification is available. Returns 'en', 'fr', another ISO code for a
+ * recognised Latin-script language, or 'und' for other scripts.
+ */
 export function detectLanguage(text: string): string {
   const raw = (text || '').trim();
   if (!raw) return 'en';
@@ -36,11 +60,18 @@ export function detectLanguage(text: string): string {
   const words = raw.toLowerCase().split(/[^\p{L}']+/u).filter(Boolean);
   let french = 0;
   let english = 0;
+  const other: Record<string, number> = { es: 0, pt: 0, de: 0, it: 0 };
   for (const word of words) {
     const bare = word.replace(/^(?:l|d|j|m|t|s|n|c|qu)'/, '');
     if (FRENCH_MARKERS.has(word) || FRENCH_MARKERS.has(bare)) french++;
     if (ENGLISH_MARKERS.has(word)) english++;
+    for (const code of Object.keys(other)) if (OTHER_LANGUAGE_MARKERS[code].has(word)) other[code]++;
   }
+  // Another language needs clear evidence: at least two of its own words, and more of them
+  // than of French or English (which share short words such as "la", "de", "me").
+  const [bestOther, bestScore] = Object.entries(other).sort((a, b) => b[1] - a[1])[0];
+  if (bestScore >= 2 && bestScore > french && bestScore > english) return bestOther;
+
   if (/[éèêëàâùûçôîïœ]/i.test(raw)) french += 1;
   if (french > english && french >= 1) return 'fr';
   return 'en';

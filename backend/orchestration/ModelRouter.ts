@@ -81,14 +81,23 @@ export class ModelRouter {
     this.unavailableModels.add(`${provider}:${model}`);
   }
 
-  isCircuitOpen(candidate: { provider: string; model: string }): boolean {
-    const state = this.circuits.get(this.key(candidate));
+  /** Circuit key covering every model of a provider (a rejected API key fails them all). */
+  private providerKey(provider: string): string {
+    return `${provider}:*`;
+  }
+
+  private isOpen(key: string): boolean {
+    const state = this.circuits.get(key);
     if (!state) return false;
     if (Date.now() >= state.openUntil) {
-      this.circuits.delete(this.key(candidate));
+      this.circuits.delete(key);
       return false;
     }
     return true;
+  }
+
+  isCircuitOpen(candidate: { provider: string; model: string }): boolean {
+    return this.isOpen(this.key(candidate)) || this.isOpen(this.providerKey(candidate.provider));
   }
 
   resetCircuits(): void {
@@ -125,7 +134,10 @@ export class ModelRouter {
         let state = 'ready';
         if (!provider || !provider.isConfigured()) state = 'provider_not_configured';
         else if (this.unavailableModels.has(this.key(candidate))) state = 'model_not_served';
-        else if (this.isCircuitOpen(candidate)) state = `circuit_open:${this.circuits.get(this.key(candidate))?.kind}`;
+        else if (this.isCircuitOpen(candidate)) {
+          const open = this.circuits.get(this.key(candidate)) || this.circuits.get(this.providerKey(candidate.provider));
+          state = `circuit_open:${open?.kind}`;
+        }
         return { provider: candidate.provider, model: candidate.model, tier: candidate.tier, state };
       });
     }
@@ -191,7 +203,11 @@ export class ModelRouter {
 
           const openFor = circuitOpenMs(providerError.kind, providerError.retryAfterMs);
           if (openFor > 0) {
-            this.circuits.set(this.key(candidate), { openUntil: Date.now() + openFor, kind: providerError.kind });
+            // Missing or rejected credentials are a property of the provider, not of one model:
+            // none of its models is tried again until the circuit closes.
+            const wholeProvider = providerError.kind === 'auth' || providerError.kind === 'not_configured';
+            const circuitKey = wholeProvider ? this.providerKey(candidate.provider) : this.key(candidate);
+            this.circuits.set(circuitKey, { openUntil: Date.now() + openFor, kind: providerError.kind });
           }
 
           // A same-model retry must never use up the attempts the remaining candidates need:

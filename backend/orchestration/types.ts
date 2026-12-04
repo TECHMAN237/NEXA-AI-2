@@ -153,6 +153,11 @@ export interface IntentEntities {
   title?: string;
   date?: string;
   dateExpression?: string;
+  /**
+   * A date the student wrote that is not a real calendar date ("February 30th"). When set
+   * (and `date` is not), Xena asks which day is meant instead of assuming one.
+   */
+  unresolvedDate?: string;
   time?: string;
   timeExpression?: string;
   /** Set when the student gave an hour without AM/PM that cannot be resolved ("at 3"). */
@@ -265,7 +270,8 @@ export interface ConversationState {
   conversation_id: string;
   user_id: string;
   pending: PendingAction | null;
-  last_refs: Partial<Record<RecordKind, { id: string; at: string }>>;
+  /** The record of each kind this conversation last handled; `turn` = the turn it was handled in. */
+  last_refs: Partial<Record<RecordKind, { id: string; at: string; turn?: number }>>;
   last_kind?: RecordKind;
   language?: string;
   turn_count: number;

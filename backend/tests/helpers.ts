@@ -163,7 +163,7 @@ export function createHarness(options: { models?: 'both' | 'gemini' | 'anthropic
   const classify = options.classify || (() => classification());
   const structured = (call: RecordedCall) => {
     if (call.schemaName === 'IntentClassification') return classify(currentMessageOf(call), call);
-    if (call.schemaName === 'LearnedPreference') return { fact: '', category: 'General' };
+    if (call.schemaName === 'LearnedPreference') return { fact: '', category: 'General', replaces: '' };
     throw new Error(`No scripted reply for schema ${call.schemaName}`);
   };
   gemini.structuredReply = structured;

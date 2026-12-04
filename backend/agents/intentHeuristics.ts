@@ -1,9 +1,11 @@
 import type { ConversationState, IntentEntities, IntentName, IntentResult, PlanTaskEntity } from '../orchestration/types.js';
+import { MUTATING_INTENTS } from '../orchestration/types.js';
 import { extractEventParams, extractExplicitDateFromText, extractReminderParams } from '../utils/reminderParser.js';
 import { extractDurationFromText, extractTimeFromText } from '../utils/timeUtils.js';
 import { extractVaultContent } from '../server/contextualNormalizer.js';
 import { DailyScheduleEngine } from '../services/DailyScheduleEngine.js';
 import { isClockTime, ZonedNow } from '../utils/timezone.js';
+import { foldAccents, matchFolded, nfc, replaceFolded } from '../utils/textFold.js';
 import { detectLanguage } from './language.js';
 
 /**
@@ -32,12 +34,15 @@ import { detectLanguage } from './language.js';
 const AFFIRMATION = /^(?:yes|yeah|yep|yup|ya|sure|ok|okay|okey|k|please do|do it|go ahead|go for it|yes please|yes do it|of course|absolutely|definitely|correct|right|exactly|that'?s right|that is right|sounds good|perfect|please|alright|oui|ouais|ouai|d'?accord|dacc|vas[- ]y|allez|bien s[uû]r|s'?il te pla[iî]t|s'?il vous pla[iî]t|stp|svp|ok merci|oui merci|oui s'?il te pla[iî]t|yes thanks|yes thank you|ok thanks)[\s.!,]*$/i;
 const NEGATION = /^(?:no|nope|nah|no thanks|no thank you|not now|not really|never ?mind|cancel|cancel that|cancel it|forget it|forget that|don'?t|do not|stop|skip it|leave it|non|non merci|pas maintenant|pas vraiment|laisse tomber|laisse|annule|oublie)[\s.!,]*$/i;
 
+// Every pattern in this file is tested against accent-folded text (see utils/textFold.ts):
+// `\b` does not see a word boundary next to "é" or "à", so French would silently not match.
+
 export function isAffirmation(text: string): boolean {
-  return AFFIRMATION.test(text.trim());
+  return AFFIRMATION.test(foldAccents(text.trim()));
 }
 
 export function isNegation(text: string): boolean {
-  return NEGATION.test(text.trim());
+  return NEGATION.test(foldAccents(text.trim()));
 }
 
 // --------------------------------------------------------------------------------------
@@ -52,12 +57,14 @@ const ACTION_SIGNAL = new RegExp([
   // verbs
   'remind', 'reminder', 'rappel', 'rappelle', 'schedul', 'register', 'enregistr', 'inscri', 'delete', 'remov',
   'cancel', 'eras', 'supprim', 'annul', 'effac', 'reschedul', 'postpon', 'd[ée]plac', 'd[ée]cal',
-  'organi[sz]', 'plan', 'arrang', 'save', 'store', 'remember', 'retien', 'souvien', 'm[ée]moris',
+  'organi[sz]', 'plan', 'arrang', 'save', 'store', 'remember', 'retien', 'reten', 'souvien', 'm[ée]moris',
   'forget', 'oubli', 'instead', 'actually', 'plut[oô]t',
   // domain nouns
   'event', '[ée]v[ée]nement', 'meeting', 'r[ée]union', 'appointment', 'rendez', 'conference', 'vault', 'volt', 'coffre',
   'timetable', 'emploi du temps', 'exam', 'subject', 'mati[èe]re', 'course', 'cours', 'assessment', 'deadline',
-  'calendar', 'calendrier', 'agenda', 'alarm', 'notif'
+  'calendar', 'calendrier', 'agenda', 'alarm', 'notif',
+  // questions about recorded study data ("what should I study first?", "how am I doing?")
+  'what should i', 'how am i doing', 'weak', 'confidence', 'progress', 'que dois', 'faibles?'
 ].map(part => `\\b${part}`).join('|'), 'i');
 
 /**
@@ -70,7 +77,7 @@ export function mayNeedClassification(text: string, state: ConversationState, la
   // understood in that light, whatever words it uses.
   if (state.open_question?.type === 'offer') return true;
   if (language !== 'en' && language !== 'fr') return true; // heuristics only cover EN/FR
-  if (ACTION_SIGNAL.test(text)) return true;
+  if (ACTION_SIGNAL.test(foldAccents(text))) return true;
   // A follow-up about the plan just discussed ("make the second activity shorter", "why that order?").
   if (state.last_kind === 'plan' && /\b(?:activity|activities|task|block|session|first|second|third|last|shorter|longer|more time|less time|why|explain|activit[ée]|t[âa]che|bloc|premi[èe]re?|deuxi[èe]me|pourquoi)\b/i.test(text)) {
     return true;
@@ -87,8 +94,8 @@ export function mayNeedClassification(text: string, state: ConversationState, la
 // Explicit request detection (veto)
 // --------------------------------------------------------------------------------------
 
-const ACTION_VERBS_EN = 'remind|set|create|add|make|schedule|register|save|store|keep|remember|note|record|put|book|log|delete|remove|cancel|erase|clear|drop|forget|move|change|reschedule|postpone|push|shift|update|modify|edit|rename|organi[sz]e|plan|arrange|generate|build|prepare|draw up|notify|alert|wake';
-const ACTION_VERBS_FR = 'rappelle|rappelez|cr[ée]e|cr[ée]ez|cr[ée]er|ajoute|ajoutez|ajouter|enregistre|enregistrez|enregistrer|inscris|note|notez|noter|sauvegarde|garde|gardez|retiens|retenez|m[ée]morise|mets|mettez|supprime|supprimez|supprimer|annule|annulez|annuler|efface|effacez|enl[èe]ve|oublie|d[ée]place|d[ée]cale|reporte|change|changez|changer|modifie|modifiez|modifier|renomme|organise|organisez|organiser|planifie|planifiez|planifier|g[ée]n[èe]re|pr[ée]pare|pr[ée]viens|programme';
+const ACTION_VERBS_EN = 'remind|set|create|add|make|schedule|register|save|store|keep|remember|note|record|put|book|log|delete|remove|cancel|erase|clear|drop|forget|move|change|reschedule|postpone|push|shift|update|modify|edit|rename|organi[sz]e|plan|arrange|generate|build|prepare|draw up|notify|alert|wake|shorten|extend|lengthen|reduce|swap';
+const ACTION_VERBS_FR = 'rappelle|rappelez|cr[ée]e|cr[ée]ez|cr[ée]er|ajoute|ajoutez|ajouter|enregistre|enregistrez|enregistrer|inscris|note|notez|noter|sauvegarde|garde|gardez|retiens|retenez|m[ée]morise|mets|mettez|supprime|supprimez|supprimer|annule|annulez|annuler|efface|effacez|enl[èe]ve|oublie|d[ée]place|d[ée]cale|reporte|change|changez|changer|modifie|modifiez|modifier|renomme|organise|organisez|organiser|planifie|planifiez|planifier|g[ée]n[èe]re|pr[ée]pare|pr[ée]viens|programme|raccourcis|allonge|rallonge|r[ée]duis|augmente|prolonge|[ée]change|corrige|souviens[- ]toi';
 
 const REQUEST_PATTERNS: RegExp[] = [
   // Imperative at the start (optionally addressed / softened)
@@ -103,7 +110,8 @@ const REQUEST_PATTERNS: RegExp[] = [
   // Unmistakable command phrases anywhere in the sentence
   /\b(?:remind me|set (?:up )?(?:a|an|another|my) (?:reminder|alarm)|don'?t let me forget|rappelle[- ]moi|fais[- ]moi penser|pr[ée]viens[- ]moi)\b/i,
   /\b(?:in|to|into)\s+(?:my\s+|the\s+)?vault\b/i,
-  /^\s*(?:vault|volt|coffre)\s*[:,\-]/i,
+  // An utterance addressed to the Vault ("Vault: …", spoken "volt remember that…").
+  /^\s*(?:vault|vaults|volt|volts|valts|coffre)\b(?!\s+(?:is|are|was|has|does|can|est)\b)/i,
   /\bdans\s+(?:mon|le)\s+(?:coffre|vault)\b/i,
   // Noun-phrase commands: "Reminder: call dad at 4", "New event Friday 3pm"
   /^\s*(?:new\s+|a\s+|another\s+|nouveau\s+|nouvel\s+|un\s+)?(?:reminder|event|rappel|[ée]v[ée]nement|alarm)\s*[:\-–]/i,
@@ -116,7 +124,7 @@ const REQUEST_PATTERNS: RegExp[] = [
 
 /** True when the message is phrased as a request/instruction to Xena. */
 export function hasExplicitRequestMarker(text: string): boolean {
-  const trimmed = text.trim();
+  const trimmed = foldAccents(text.trim());
   return REQUEST_PATTERNS.some(pattern => pattern.test(trimmed));
 }
 
@@ -173,7 +181,8 @@ export function spokenTimeToDigits(text: string): string {
 }
 
 /** "tomorrow morning", "ce soir" -> the part of the day, when no clock time was given. */
-export function detectDayPart(text: string): IntentEntities['dayPart'] | undefined {
+export function detectDayPart(rawText: string): IntentEntities['dayPart'] | undefined {
+  const text = foldAccents(rawText);
   if (/\b(?:morning|matin|matin[ée]e)\b/i.test(text)) return 'morning';
   if (/\b(?:afternoon|apr[èe]s[- ]midi)\b/i.test(text)) return 'afternoon';
   if (/\b(?:evening|soir|soir[ée]e)\b/i.test(text)) return 'evening';
@@ -196,7 +205,7 @@ function timeEntity(rawText: string): Pick<IntentEntities, 'time' | 'timeExpress
 
 const CORRECTION_MARKER = /(?:\s*(?:\.{2,}|…|,|;|—|–|-)\s*|\s+)(?:actually(?:,)? no|no(?:,)? wait|wait(?:,)? no|no(?:,)? actually|actually|i mean|i meant|sorry|scratch that|or rather|rather|make that|non(?:,)? en fait|en fait non|enfin non|non plut[oô]t|plut[oô]t|je veux dire|pardon)\b[,\s]*/i;
 const DATE_WORDS = /\b(?:(?:next|this|on)\s+)?(?:today|tomorrow|tonight|the day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|demain|aujourd'hui|apr[èe]s[- ]demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b/gi;
-const TIME_WORDS = /\b(?:at|around|about|vers|à)\s+\d{1,2}(?::\d{2}|h\d{0,2})?\s*(?:am|pm|a\.m\.|p\.m\.)?(?:\s+(?:in the|this|at)\s+(?:morning|afternoon|evening|night))?/gi;
+const TIME_WORDS = /(?:\b(?:at|around|about|vers)|(?<![A-Za-zÀ-ÿ])à)\s+\d{1,2}(?::\d{2}|h\d{0,2})?\s*(?:am|pm|a\.m\.|p\.m\.)?(?:\s+(?:in the|this|at)\s+(?:morning|afternoon|evening|night))?/gi;
 
 /**
  * Resolves a correction made inside one utterance, as people do when speaking:
@@ -223,6 +232,23 @@ export function resolveSelfCorrection(text: string): string {
   return `${kept.replace(/\s+/g, ' ').replace(/[\s,.;…-]+$/, '')} ${after}`.trim();
 }
 
+const MONTH = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)';
+const DATE_LIKE = new RegExp(
+  `\\b${MONTH}\\.?\\s+(?:the\\s+)?\\d{1,2}(?:st|nd|rd|th)?\\b|\\b\\d{1,2}(?:st|nd|rd|th|er)?\\s+(?:of\\s+)?${MONTH}\\b|\\b\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?\\b|\\b\\d{4}-\\d{2}-\\d{2}\\b`, 'i');
+
+/**
+ * A date the student wrote that does not exist ("February 30th", "31/04"): returns it as
+ * written, or undefined when the text holds no such expression. Xena then asks which day is
+ * meant — it must never quietly fall back to today.
+ */
+export function unresolvedDateExpression(text: string, wallClock: Date): string | undefined {
+  const source = nfc(text || '');
+  const match = DATE_LIKE.exec(foldAccents(source));
+  if (!match) return undefined;
+  const written = source.slice(match.index, match.index + match[0].length);
+  return extractExplicitDateFromText(written, wallClock).isExplicit ? undefined : written;
+}
+
 function dateEntity(text: string, now: ZonedNow): Pick<IntentEntities, 'date' | 'dateExpression'> {
   const info = extractExplicitDateFromText(text, now.wallClock);
   return info.isExplicit && info.date ? { date: info.date, dateExpression: info.matchedText } : {};
@@ -239,6 +265,48 @@ export function detectOfferInReply(reply: string): string | null {
   if (!match) return null;
   const start = Math.max(reply.lastIndexOf('.', match.index!), reply.lastIndexOf('\n', match.index!), reply.lastIndexOf('!', match.index!)) + 1;
   return reply.slice(start, match.index! + match[0].length).trim().slice(0, 240);
+}
+
+const NON_ANSWER = /^(?:h+m+|u+m+|u+h+|er+m*|well|wait|hold on|one (?:sec|second|moment|minute)|just a (?:sec|second|moment|minute)|give me a (?:sec|second|moment|minute)|let me (?:think|see|check)|i(?:'m| am) not sure|not sure|i don'?t know|i do not know|no idea|dunno|good question|e+u+h+|attends|une (?:seconde|minute)|un instant|je ne sais pas|je sais pas|j'en sais rien|aucune idee|laisse[- ]moi (?:reflechir|voir|verifier)|je reflechis|bonne question)\b/i;
+
+/**
+ * True when a message is a hesitation rather than an answer: "Hmm, let me think.",
+ * "I'm not sure yet", "Je ne sais pas". Asked "What should I remind you about?", such a
+ * reply must leave the question open — it is not the name of the reminder.
+ */
+export function isNonAnswer(text: string): boolean {
+  const folded = foldAccents(text.trim());
+  if (!NON_ANSWER.test(folded) || folded.split(/\s+/).length > 9) return false;
+  return !extractTimeFromText(spokenTimeToDigits(folded)) && !extractExplicitDateFromText(folded).isExplicit;
+}
+
+/** True when Xena created or changed a reminder or event in the turn just before this one. */
+export function handledInPreviousTurn(state: ConversationState): boolean {
+  const kind = state.last_kind;
+  if (kind !== 'reminder' && kind !== 'event') return false;
+  const turn = state.last_refs[kind]?.turn;
+  return turn !== undefined && turn === (state.turn_count || 0);
+}
+
+const WHEN_TOKENS = /\b(?:today|tomorrow|tonight|noon|midnight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december|next|this|week|month|o'clock|am|pm|a\.m|p\.m|morning|afternoon|evening|night|demain|aujourd'hui|apres[- ]demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre|prochaine?|semaine|mois|midi|minuit|heures?|h|matin|soir|apres[- ]midi|nuit)\b/g;
+const WHEN_FILLERS = /\b(?:and|oh|ok|okay|so|at|on|for|around|about|in|the|of|by|et|a|au|le|la|ce|cette|pour|vers|de|du|please|s'il te plait|stp|svp|merci|thanks)\b/g;
+
+/**
+ * True when the message is nothing but a time and/or a date: "At 8 PM", "On Friday",
+ * "Demain à 18h". Said right after Xena handled a reminder or event, it adjusts that record.
+ */
+export function isBareWhenExpression(text: string): boolean {
+  const folded = foldAccents(spokenTimeToDigits(text.trim())).toLowerCase();
+  if (!folded || folded.split(/\s+/).length > 7) return false;
+  const hasWhen = Boolean(extractTimeFromText(folded)) || extractExplicitDateFromText(folded).isExplicit
+    || /\b(?:noon|midnight|midi|minuit)\b/.test(folded);
+  if (!hasWhen) return false;
+  const rest = folded
+    .replace(/\d+(?:st|nd|rd|th|er)?/g, ' ')
+    .replace(WHEN_TOKENS, ' ')
+    .replace(WHEN_FILLERS, ' ')
+    .replace(/[\s:.,;!?'’-]+/g, '');
+  return rest.length === 0;
 }
 
 /** "Yes", "yes, but…", "ok do it", "oui, mais…" — an acceptance, possibly with changes. */
@@ -279,10 +347,15 @@ const TARGET_NOISE: RegExp[] = [
   /^(?:please|kindly|hey|xena|ok|okay|actually|can you|could you|would you|peux[- ]tu|pourrais[- ]tu|s'il te pla[iî]t)[\s,]+/gi,
   /\b(?:delete|remove|cancel|erase|clear|drop|forget|move|change|reschedule|postpone|push|shift|update|modify|edit|rename|supprime|annule|efface|enl[èe]ve|oublie|d[ée]place|d[ée]cale|reporte|change|modifie)\b/gi,
   /\b(?:my|the|a|an|this|that|mon|ma|mes|le|la|les|ce|cet|cette|un|une)\b/gi,
+  // Clock times only. A bare number is part of the name ("my chapter 3 reminder").
+  /\b(?:at|around|by|vers)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.|h\d{0,2})?(?![A-Za-z0-9])/gi,
+  /\b\d{1,2}(?::\d{2}\s*(?:am|pm|a\.m\.|p\.m\.)?|\s*(?:am|pm|a\.m\.|p\.m\.|h\d{0,2}))(?![A-Za-z0-9])/gi,
   /\b(?:reminders?|rappels?|events?|[ée]v[ée]nements?|alarms?|notes?|plans?|about|for|on|at|from|of|de|du|pour|sur|concernant)\b/gi,
   /\b(?:today|tomorrow|tonight|demain|aujourd'hui|ce soir|monday|tuesday|wednesday|thursday|friday|saturday|sunday|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|next|this|prochain|prochaine)\b/gi,
-  /\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.|h\d{0,2})?\b/gi,
-  /\b(?:please|s'il te pla[iî]t|stp|svp|vault|volt|coffre|in|to|dans)\b/gi
+  /\b(?:please|s'il te pla[iî]t|stp|svp|vault|volt|coffre|in|to|dans|du|des)\b/gi,
+  // Words `\b` cannot delimit because they start or end with an accented letter.
+  /(?<![A-Za-zÀ-ÿ])(?:[ée]v[ée]nements?|[àa] propos|au sujet)(?![A-Za-zÀ-ÿ])/gi,
+  /(?<![A-Za-zÀ-ÿ])à(?![A-Za-zÀ-ÿ])/gi
 ];
 
 function targetWords(text: string): string | undefined {
@@ -292,7 +365,7 @@ function targetWords(text: string): string | undefined {
 
 /** Splits "move my maths reminder to 7 PM" into the selector part and the new-value part. */
 function splitUpdate(text: string): { selector: string; change: string } {
-  const match = text.match(/^(.*?)\b(?:to|at|for|[àa]|au|pour)\s+(?=(?:\d|noon|midnight|midi|minuit|today|tomorrow|tonight|demain|next|this|on\s|monday|tuesday|wednesday|thursday|friday|saturday|sunday|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|january|february|march|april|may|june|july|august|september|october|november|december))(.*)$/i);
+  const match = text.match(/^(.*?)(?<![A-Za-zÀ-ÿ])(?:to|at|for|[àa]|au|pour)\s+(?=(?:\d|noon|midnight|midi|minuit|today|tomorrow|tonight|demain|next|this|on\s|monday|tuesday|wednesday|thursday|friday|saturday|sunday|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|january|february|march|april|may|june|july|august|september|october|november|december))(.*)$/i);
   if (match) return { selector: match[1], change: match[2] };
   return { selector: text, change: text };
 }
@@ -385,6 +458,138 @@ const P = {
   capabilityQuestion: /^(?:can|could|do|does|are|is|will|would)\s+(?:you|xena)\b[^.!]*\?\s*$|^(?:peux|pourrais|sais)[- ]tu\b[^.!]*\?\s*$/i
 };
 
+/** Words that stand in for content the student has not given yet ("save something in my vault"). */
+const PLACEHOLDER_CONTENT = /^(?:this|that|it|ceci|cela|ca|something|some thing|anything|a note|a thing|stuff|things|quelque chose|un truc|une note|une chose|des choses)$/i;
+
+export function isPlaceholderContent(text: string): boolean {
+  return PLACEHOLDER_CONTENT.test(foldAccents((text || '').trim().replace(/[\s.!?]+$/, '')));
+}
+
+// Where a title stops and the date, time or place begins (tested on folded text).
+const TITLE_END = /\s+(?:(?:on|at|this|next|tomorrow|today|tonight|from|le|ce|cette|demain|aujourd'hui|apres[- ]demain|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|monday|tuesday|wednesday|thursday|friday|saturday|sunday|au|chez|dans)(?=\s|$)|a\s+(?:\d|la\s|l')|vers\s+\d)/i;
+
+/** "Gala vendredi à 19h" -> "Gala". */
+function cutTitle(tail: string): string | undefined {
+  const source = nfc(tail);
+  const end = foldAccents(source).search(TITLE_END);
+  const title = (end >= 0 ? source.slice(0, end) : source)
+    .replace(/["«»]+/g, ' ').replace(/\s+/g, ' ').replace(/^[\s,.:;'-]+|[\s,.:;?!'-]+$/g, '').trim();
+  return isPlausibleTitle(title) ? title : undefined;
+}
+
+/** An event the student names: "an event called X …", "un événement appelé X …", "Événement : X …". */
+function namedEventTitle(text: string): string | undefined {
+  const named = matchFolded(/\b(?:called|named|titled|entitled|appele+|nomme+|intitule+|baptise+)\s+(.+)$/i, text)
+    || matchFolded(/\b(?:events?|evenements?)\s*[:–-]\s*(.+)$/i, text);
+  return named ? cutTitle(named[1]) : undefined;
+}
+
+/** "… au Palais des Congrès", "… à la Bibliothèque centrale", "… chez Marie". */
+function frenchLocation(text: string): string | undefined {
+  const place = matchFolded(/\s(?:au|a la|a l'|chez)\s*([A-Z][^.,;!?]{1,40}?)(?=\s+(?:le|ce|cette|demain|a\s+\d|vers\s+\d|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b|[.,;!?]|$)/, text);
+  return place ? place[1].trim() : undefined;
+}
+
+const EN_WHEN = /\b(?:at|from|by)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)?|\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\b\d{4}-\d{2}-\d{2}\b/gi;
+
+/**
+ * "… on Friday at 3 PM at the Main Hall": a place named AFTER the date and time. Looking
+ * only there keeps a title such as "Night at the Museum" from being read as a location.
+ */
+function englishLocation(text: string): string | undefined {
+  let end = -1;
+  for (const match of text.matchAll(EN_WHEN)) end = (match.index ?? 0) + match[0].length;
+  if (end < 0) return undefined;
+  const place = text.slice(end).match(/^\s*,?\s*(?:at|in)\s+(?:the\s+)?([A-Z][\w' -]{1,40}?)\s*[.,;!?]*$/);
+  return place ? place[1].trim() : undefined;
+}
+
+/**
+ * Entities of an event sentence. The legacy extractor reads English only and returns a
+ * sentence it could not parse whole as the "title"; this adds what French needs and never
+ * lets a command sentence become the name of an event.
+ */
+function eventEntities(text: string, now: ZonedNow): IntentEntities {
+  const params = extractEventParams(text, undefined, now.wallClock);
+  const entities: IntentEntities = {};
+  if (params.isTitleValid && isPlausibleTitle(params.title)) entities.title = params.title.trim();
+  const named = namedEventTitle(text);
+  if (named && (!entities.title || entities.title.length > named.length + 8)) entities.title = named;
+  if (entities.title && entities.title !== named &&
+      /^(?:enregistre[rz]?|ajoute[rz]?|cree[rz]?|inscris|note[rz]?|mets|j'ai|je|nous|on a)\b/i.test(foldAccents(entities.title))) {
+    delete entities.title;
+  }
+  if (params.isDateExplicit && params.date && params.date !== 'Not specified') entities.date = params.date;
+  else {
+    const impossible = unresolvedDateExpression(text, now.wallClock);
+    if (impossible) entities.unresolvedDate = impossible;
+  }
+  if (params.isTimeExplicit && isClockTime(params.time)) entities.time = params.time.slice(0, 5);
+  if (params.isLocationExplicit && params.location && params.location !== 'Not specified') entities.location = params.location;
+  else {
+    const place = frenchLocation(text) || englishLocation(text);
+    if (place) entities.location = place;
+  }
+  return entities;
+}
+
+// ---- French reminders -------------------------------------------------------------------
+// The legacy reminder parser reads English: given "Rappelle-moi de réviser la chimie
+// vendredi à 18h" it returns the whole sentence as the title and no date.
+
+const FR_REMINDER_COMMAND = /\b(?:rappelle[- ]moi|fais[- ]moi penser|previens[- ]moi|(?:cree|ajoute|mets|programme)[- ]?(?:moi\s+)?un rappel)\b|^\s*(?:nouveau\s+|un\s+)?rappel\s*[:–-]/i;
+const FR_REMINDER_REST = /^.*?(?:rappelle[- ]moi|fais[- ]moi penser|previens[- ]moi|(?:cree|ajoute|mets|programme)[- ]?(?:moi\s+)?un rappel|rappel\s*[:–-])\s*[:,]?\s*(.*)$/i;
+const FR_JOUR = '(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)';
+const FR_MOIS = '(?:janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre)';
+// Every way a French sentence says WHEN (removed from the title; tested on folded text).
+const FR_WHEN = new RegExp([
+  `apres[- ]demain`, `demain(?: matin| soir| apres[- ]midi)?`, `aujourd'hui`,
+  `ce soir`, `ce matin`, `cet apres[- ]midi`, `cette nuit`,
+  `(?:tous les|chaque) ${FR_JOUR}s?`, `tous les (?:jours|soirs|matins|mois)`, `toutes les semaines`, `chaque (?:jour|semaine|mois|soir|matin)`,
+  `(?:ce |le )?${FR_JOUR}(?: prochain)?(?: matin| soir| apres[- ]midi)?`,
+  `le \\d{1,2}(?:er)?(?: ${FR_MOIS})?(?: \\d{4})?`, `\\d{1,2}(?:er)? ${FR_MOIS}(?: \\d{4})?`,
+  `dans \\d+ (?:jours?|heures?|minutes?)`, `la semaine prochaine`, `le mois prochain`,
+  `(?:a|vers|pour) \\d{1,2}\\s*(?:h|heures?|:)\\s*\\d{0,2}(?: du (?:matin|soir)| de l'apres[- ]midi)?`,
+  `(?:a|vers) (?:midi|minuit)`, `du matin`, `du soir`, `le matin`, `le soir`
+].map(part => `(?<![a-z0-9])${part}(?![a-z0-9])`).join('|'), 'gi');
+
+/** What the reminder is about, without the command and without the date and time. */
+function frenchReminderTitle(text: string): string | undefined {
+  const rest = matchFolded(FR_REMINDER_REST, text);
+  if (!rest) return undefined;
+  const title = replaceFolded(FR_WHEN, rest[1])
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:\s*(?:de\s+|d'|que\s+|qu'|pour\s+|à\s+|,|:))+/i, '')
+    .replace(/\s+(?:de|d'|et|,)\s*$/i, '')
+    .replace(/^[\s,.:;'-]+|[\s,.:;?!-]+$/g, '')
+    .trim();
+  if (!isPlausibleTitle(title) || PLACEHOLDER_CONTENT.test(foldAccents(title))) return undefined;
+  return title.charAt(0).toUpperCase() + title.slice(1);
+}
+
+function frenchRepeat(folded: string): IntentEntities['repeat'] | undefined {
+  if (/\b(?:tous les (?:jours|soirs|matins)|chaque (?:jour|soir|matin)|quotidien(?:nement)?)\b/i.test(folded)) return 'daily';
+  if (new RegExp(`\\b(?:toutes les semaines|chaque semaine|hebdomadaire|(?:tous les|chaque) ${FR_JOUR}s?)\\b`, 'i').test(folded)) return 'weekly';
+  if (/\b(?:tous les mois|chaque mois|mensuel(?:lement)?)\b/i.test(folded)) return 'monthly';
+  return undefined;
+}
+
+/** "Rename my maths reminder to Algebra revision" -> which record, and its new name. */
+function renameParts(text: string): { selector: string; newTitle: string } | null {
+  const parts = matchFolded(/^(.*?\b(?:rename|renomme[rz]?)\b.*?)\s+(?:to|as|en)\s+["'«]?\s*(.+?)["'»]?[\s.!]*$/i, text);
+  if (!parts) return null;
+  const newTitle = parts[2].trim();
+  return isPlausibleTitle(newTitle) ? { selector: parts[1], newTitle } : null;
+}
+
+/** The part of a planning request that lists the work: what follows "Organise my day: …". */
+function planBody(text: string): string {
+  // A clock time such as "8:30" is not a separator.
+  const split = text.match(/^(.*?\D)\s*:(?!\d)\s*(.+)$/s);
+  if (split && P.planGenerate.test(foldAccents(split[1]))) return split[2];
+  return text;
+}
+
 function base(intent: IntentName, explicit: boolean, entities: IntentEntities, language: string, confidence: number, reason: string): IntentResult {
   return {
     intent,
@@ -425,60 +630,146 @@ export function extractContinuationEntities(text: string, missing: string[], now
   return entities;
 }
 
+/**
+ * Deterministic classification. Command grammar alone is not enough to act: "I should plan
+ * my week at some point" contains "plan my week", but it is the student thinking aloud, not
+ * an instruction to Xena. An operation is reported as explicitly requested only when the
+ * sentence is also phrased as a request (imperative, "can you…", "please…", "remind me…").
+ * Otherwise it is a mention: Xena may offer to do it, and does nothing until told to.
+ */
 export function heuristicClassify(text: string, state: ConversationState, now: ZonedNow): IntentResult {
+  const result = classifyByGrammar(text, state, now);
+  if (!result.explicitActionRequested || !MUTATING_INTENTS.has(result.intent)) return result;
+  if (hasExplicitRequestMarker(text)) return result;
+  // A bare time or date right after an operation carries no verb at all, by nature.
+  if (handledInPreviousTurn(state) && isBareWhenExpression(text)) return result;
+  return {
+    ...result,
+    explicitActionRequested: false,
+    confidence: Math.min(result.confidence, 0.6),
+    reasoningSummary: 'Mentions an operation without asking Xena to perform it.'
+  };
+}
+
+// Where a second command starts inside one message: "… and save in my vault that …",
+// "… puis rappelle-moi …". Only a break followed by a command verb counts, so "bread and
+// milk" or "study maths and write my essay" are never cut.
+const CLAUSE_BREAK = new RegExp(
+  `(?:\\s*[.;]\\s+|\\s*,\\s*(?:(?:and then|and also|and|then|et aussi|et|puis)\\s+)?|\\s+(?:and then|and also|and|then|et aussi|et|puis)\\s+)` +
+  `(?=(?:please\\s+|also\\s+)?(?:${ACTION_VERBS_EN}|${ACTION_VERBS_FR})\\b)`, 'gi');
+
+/** "Register X on Sunday and save in my vault that Y" -> its two commands. */
+export function splitCommands(text: string): string[] {
+  const source = nfc(text.trim());
+  const parts: string[] = [];
+  let last = 0;
+  for (const match of foldAccents(source).matchAll(CLAUSE_BREAK)) {
+    if (!match.index) continue;
+    parts.push(source.slice(last, match.index));
+    last = match.index + match[0].length;
+  }
+  parts.push(source.slice(last));
+  return parts.map(part => part.trim()).filter(part => part.length > 0);
+}
+
+/**
+ * Deterministic classification of a whole message, which may hold several commands
+ * ("Register Majestical Night on Sunday at 3 PM and save in my vault that the tickets are
+ * in my desk drawer"). It is treated as several only when EVERY part is, on its own, an
+ * explicit command; otherwise the message is read as one. A planning request with its list
+ * of tasks is always one request.
+ */
+export function classifyCommands(text: string, state: ConversationState, now: ZonedNow): IntentResult {
+  const whole = heuristicClassify(text, state, now);
+  if (whole.intent === 'generate_plan' || whole.intent === 'update_plan') return whole;
+  const clauses = splitCommands(text);
+  if (clauses.length < 2 || clauses.length > 4) return whole;
+  const parts = clauses.map(clause => heuristicClassify(clause, state, now));
+  const allCommands = parts.every(part => part.explicitActionRequested && part.intent !== 'conversation' && part.intent !== 'general_question');
+  if (!allCommands) return whole;
+  const [first, ...rest] = parts;
+  return {
+    ...first,
+    complexity: 'moderate',
+    additionalActions: rest.slice(0, 3).map(part => ({ intent: part.intent, explicit: true, entities: part.entities })),
+    reasoningSummary: `${parts.length} explicit commands in one message.`
+  };
+}
+
+function classifyByGrammar(text: string, state: ConversationState, now: ZonedNow): IntentResult {
   // Spoken clock times are rewritten to digits, and a correction made within the utterance
   // ("tomorrow… actually no, Friday") is resolved, once, for every parser used below.
-  const trimmed = resolveSelfCorrection(spokenTimeToDigits(text.trim()))
+  const trimmed = nfc(resolveSelfCorrection(spokenTimeToDigits(text.trim()))
+    // "à 9 heures" / "vers 18 heures 30" are clock times ("pendant 2 heures" is a duration).
+    .replace(/(?<![A-Za-zÀ-ÿ])([àa]|vers)\s+(\d{1,2})\s*heures?(?:\s*(\d{2}))?(?![A-Za-zÀ-ÿ\d])/gi, (_m, prep: string, h: string, min?: string) => `${prep} ${h}h${min || ''}`)
     // "around 10 in the morning" is a time; "about 3 hours" is not.
-    .replace(/\b(?:around|about|approximately|roughly|vers|environ)\s+(?=\d{1,2}(?::\d{2}|h\d{0,2}\b|\s*(?:am|pm|a\.m|p\.m|in the (?:morning|afternoon|evening)|at night|o'clock|du (?:matin|soir))))/gi, 'at ');
+    .replace(/\b(?:around|about|approximately|roughly|vers|environ)\s+(?=\d{1,2}(?::\d{2}|h\d{0,2}\b|\s*(?:am|pm|a\.m|p\.m|in the (?:morning|afternoon|evening)|at night|o'clock|du (?:matin|soir))))/gi, 'at '));
+  // Patterns are tested on `folded` (same length, no accents); values are cut from `trimmed`.
+  const folded = foldAccents(trimmed);
   const language = detectLanguage(trimmed);
-  const isQuestion = /\?\s*$/.test(trimmed) || /^(?:what|when|where|who|why|how|which|is|are|do|does|did|can|could|should|would|will|qu'|quoi|quand|où|qui|pourquoi|comment|quel|quelle|est[- ]ce)\b/i.test(trimmed);
+  const isQuestion = /\?\s*$/.test(folded)
+    || /^(?:what|when|where|who|why|how|which|is|are|do|does|did|can|could|should|would|will|qu'|quoi|quand|qui|pourquoi|comment|quels?|quelles?|est[- ]ce)\b/i.test(folded)
+    || /^où(?![A-Za-zÀ-ÿ])/i.test(trimmed); // "où" (where), not "ou" (or)
   // "Can you create reminders?" asks what Xena is able to do. "Can you remind me…?" and
   // "Can you set a reminder for 5 PM?" are polite requests: they name the student or a time.
-  const isCapabilityQuestion = P.capabilityQuestion.test(trimmed)
-    && !/\b(?:me|my|mine|us|our|moi|mon|ma|mes|nous)\b/i.test(trimmed)
+  const isCapabilityQuestion = P.capabilityQuestion.test(folded)
+    && !/\b(?:me|my|mine|us|our|moi|mon|ma|mes|nous)\b/i.test(folded)
     && !extractExplicitDateFromText(trimmed, now.wallClock).isExplicit
     && !extractTimeFromText(trimmed);
 
   // --- Vault ------------------------------------------------------------------------
-  if (P.vaultRetrieve.test(trimmed)) {
-    const about = trimmed.match(/\b(?:about|regarding|concerning|on|for|sur|concernant|[àa] propos de)\s+(.+?)[?.!]*$/i);
+  if (P.vaultRetrieve.test(folded)) {
+    const about = matchFolded(/\b(?:about|regarding|concerning|on|for|sur|concernant|a propos de)\s+(.+?)[?.!\s]*$/i, trimmed);
     return base('vault_retrieve', true, { query: about ? about[1].trim() : undefined }, language, 0.9, 'Explicit request to recall saved information.');
   }
-  if (P.vaultDelete.test(trimmed)) {
+  if (P.vaultDelete.test(folded)) {
     return base('vault_delete', true, { targetTitle: targetWords(trimmed), query: targetWords(trimmed) }, language, 0.85, 'Explicit request to delete a Vault note.');
   }
-  if (P.vaultUpdate.test(trimmed)) {
-    return base('vault_update', true, { targetTitle: targetWords(splitUpdate(trimmed).selector) }, language, 0.75, 'Explicit request to change a Vault note.');
+  if (P.vaultUpdate.test(folded)) {
+    // "Update my vault note about the locker: the code is 4417" — which note, and what it says now.
+    const parts = matchFolded(/^(.*?)\s*:\s*(.+)$/, trimmed)
+      || matchFolded(/^(.*?)\s+(?:to say|pour dire)\s+(?:that\s+|que\s+)?(.+)$/i, trimmed)
+      || matchFolded(/^(.*\b(?:vault|note|coffre)\b.*?)\s+(?:to|en)\s+(.+)$/i, trimmed);
+    const content = parts ? parts[2].replace(/[\s.!]+$/, '').trim() : '';
+    return base('vault_update', true, {
+      targetTitle: targetWords(parts ? parts[1] : trimmed),
+      content: content.length >= 2 ? content : undefined
+    }, language, 0.75, 'Explicit request to change a Vault note.');
   }
-  if (P.vaultSave.test(trimmed) && !isQuestion) {
+  if (P.vaultSave.test(folded) && !isQuestion) {
     const vaultMarker = trimmed
       .replace(/^(?:please\s+)?(?:remember|save|store|keep|put|note|add|record)\s+(?:this|that|it)?\s*(?:in|to|into)\s+(?:my\s+|the\s+)?vault\s*[:,\-]?\s*/i, '')
       .replace(/\s*(?:in|to|into)\s+(?:my\s+|the\s+)?vault\s*[.!]?$/i, '')
       .replace(/^(?:retiens|souviens[- ]toi)\s+(?:que|de)\s+/i, '')
       .replace(/\s*dans\s+(?:mon|le)\s+(?:coffre|vault)\s*[.!]?$/i, '');
     const extracted = extractVaultContent(vaultMarker);
-    const content = extracted.content && !/^(?:this|that|it|ceci|cela|ça)$/i.test(extracted.content.trim()) ? extracted.content.trim() : undefined;
+    // "Save something in my vault" names no content: Xena must ask what, not store "something".
+    const content = extracted.content && !PLACEHOLDER_CONTENT.test(foldAccents(extracted.content.trim())) ? extracted.content.trim() : undefined;
     return base('vault_save', true, { content }, language, 0.9, 'Explicit request to keep information in the Vault.');
   }
 
   // --- Read-only lookups --------------------------------------------------------------
-  if (P.reminderList.test(trimmed) && isQuestion || /^(?:show|list|view|display|montre|affiche|liste)\b[^.?!]*\b(?:reminders?|rappels?)\b/i.test(trimmed)) {
+  if (P.reminderList.test(folded) && isQuestion || /^(?:show|list|view|display|montre|affiche|liste)\b[^.?!]*\b(?:reminders?|rappels?)\b/i.test(folded)) {
     return base('list_reminders', true, { ...dateEntity(trimmed, now) }, language, 0.85, 'Request to see existing reminders.');
   }
-  if (P.eventList.test(trimmed) && isQuestion || /^(?:show|list|view|display|montre|affiche|liste)\b[^.?!]*\b(?:events?|[ée]v[ée]nements?)\b/i.test(trimmed)) {
+  if (P.eventList.test(folded) && isQuestion || /^(?:show|list|view|display|montre|affiche|liste)\b[^.?!]*\b(?:events?|[ée]v[ée]nements?)\b/i.test(folded)) {
     return base('list_events', true, { ...dateEntity(trimmed, now) }, language, 0.85, 'Request to see existing events.');
   }
-  if (P.studyQuery.test(trimmed)) {
+  if (P.studyQuery.test(folded)) {
     return base('study_tracking_query', true, { query: trimmed }, language, 0.8, 'Question about recorded study data.');
   }
 
   // --- Reminders ----------------------------------------------------------------------
-  if (P.reminderDelete.test(trimmed)) {
+  if (P.reminderDelete.test(folded)) {
     const when = dateEntity(trimmed, now);
     return base('delete_reminder', true, { targetTitle: targetWords(trimmed), targetDate: when.date, targetReference: targetWords(trimmed) ? 'named' : undefined }, language, 0.88, 'Explicit request to delete a reminder.');
   }
-  if (P.reminderUpdate.test(trimmed)) {
+  if (P.reminderUpdate.test(folded)) {
+    const rename = renameParts(trimmed);
+    if (rename) {
+      const title = targetWords(rename.selector);
+      return base('update_reminder', true, { newTitle: rename.newTitle, targetTitle: title, targetReference: title ? 'named' : undefined }, language, 0.85, 'Explicit request to rename a reminder.');
+    }
     const { selector, change } = splitUpdate(trimmed);
     const selectorDate = selector !== change ? dateEntity(selector, now).date : undefined;
     const title = targetWords(selector);
@@ -487,7 +778,7 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
       targetTitle: title, targetDate: selectorDate, targetReference: title ? 'named' : undefined
     }, language, 0.85, 'Explicit request to change a reminder.');
   }
-  if (P.reminderCreate.test(trimmed) && !isCapabilityQuestion) {
+  if (P.reminderCreate.test(folded) && !isCapabilityQuestion) {
     const params = extractReminderParams({}, trimmed, now.wallClock);
     const entities: IntentEntities = { title: params.title?.trim() || undefined };
     if (params.isDateExplicit && params.date) entities.date = params.date;
@@ -502,17 +793,39 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
     }
     if (params.repeat && params.repeat !== 'none') entities.repeat = params.repeat;
     if (params.priority && params.priority !== 'medium') entities.priority = params.priority;
+    if (FR_REMINDER_COMMAND.test(folded)) {
+      // A French command: the English parser's title and date cannot be trusted.
+      entities.title = frenchReminderTitle(trimmed);
+      if (!entities.date) Object.assign(entities, dateEntity(trimmed, now));
+      if (!entities.time && entities.ambiguousHour === undefined) Object.assign(entities, timeEntity(trimmed));
+      const repeat = frenchRepeat(folded);
+      if (repeat) entities.repeat = repeat;
+    }
     const offsets = extractNotificationOffsets(trimmed);
     if (offsets.length) entities.notificationOffsetsMinutes = offsets;
+    if (!entities.date) {
+      const impossible = unresolvedDateExpression(trimmed, now.wallClock);
+      if (impossible) {
+        entities.unresolvedDate = impossible;
+        // "Study on February 30th" -> "Study": the impossible date is not part of the task.
+        const cleaned = (entities.title || '').replace(new RegExp(`\\s*(?:on|for|by|le|pour)?\\s*${impossible.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}`, 'i'), '').trim();
+        entities.title = isPlausibleTitle(cleaned) ? cleaned : entities.title;
+      }
+    }
     return base('create_reminder', true, entities, language, 0.92, 'Explicit reminder command.');
   }
 
   // --- Events -------------------------------------------------------------------------
-  if (P.eventDelete.test(trimmed)) {
+  if (P.eventDelete.test(folded)) {
     const when = dateEntity(trimmed, now);
     return base('delete_event', true, { targetTitle: targetWords(trimmed), targetDate: when.date, targetReference: targetWords(trimmed) ? 'named' : undefined }, language, 0.88, 'Explicit request to delete an event.');
   }
-  if (P.eventUpdate.test(trimmed)) {
+  if (P.eventUpdate.test(folded)) {
+    const rename = renameParts(trimmed);
+    if (rename) {
+      const title = targetWords(rename.selector);
+      return base('update_event', true, { newTitle: rename.newTitle, targetTitle: title, targetReference: title ? 'named' : undefined }, language, 0.85, 'Explicit request to rename an event.');
+    }
     const { selector, change } = splitUpdate(trimmed);
     const title = targetWords(selector);
     return base('update_event', true, {
@@ -520,13 +833,8 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
       targetTitle: title, targetReference: title ? 'named' : undefined
     }, language, 0.85, 'Explicit request to change an event.');
   }
-  if (P.eventCreate.test(trimmed) && !isQuestion) {
-    const params = extractEventParams(trimmed, undefined, now.wallClock);
-    const entities: IntentEntities = {};
-    if (params.isTitleValid && isPlausibleTitle(params.title)) entities.title = params.title.trim();
-    if (params.isDateExplicit && params.date && params.date !== 'Not specified') entities.date = params.date;
-    if (params.isTimeExplicit && isClockTime(params.time)) entities.time = params.time.slice(0, 5);
-    if (params.isLocationExplicit && params.location && params.location !== 'Not specified') entities.location = params.location;
+  if (P.eventCreate.test(folded) && !isQuestion) {
+    const entities = eventEntities(trimmed, now);
     const offsets = extractNotificationOffsets(trimmed);
     if (offsets.length) entities.notificationOffsetsMinutes = offsets;
     return base('create_event', true, entities, language, 0.9, 'Explicit event registration command.');
@@ -534,32 +842,45 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
 
   // --- Planning -----------------------------------------------------------------------
   // "Why did you suggest that schedule?" explains the existing plan; it never builds a new one.
-  if (/\b(?:why|explain|how come|pourquoi|explique)\b[^.!]*\b(?:plan|schedule|planning|programme|order|that way|comme [çc]a)\b/i.test(trimmed) && (state.last_kind === 'plan' || /\b(?:plan|schedule|planning|programme)\b/i.test(trimmed))) {
+  if (/\b(?:why|explain|how come|pourquoi|explique)\b[^.!]*\b(?:plan|schedule|planning|programme|order|that way|comme [çc]a)\b/i.test(folded) && (state.last_kind === 'plan' || /\b(?:plan|schedule|planning|programme)\b/i.test(folded))) {
     return base('retrieve_plan', true, { ...dateEntity(trimmed, now), query: 'explain' }, language, 0.8, 'Asks for the reasoning behind the existing plan.');
   }
   // A relative edit to the plan just discussed: "make the second activity shorter…".
   if (state.last_kind === 'plan' &&
-      /\b(?:activity|activities|task|block|session|one|activit[ée]s?|t[âa]che|bloc)\b/i.test(trimmed) &&
-      /\b(?:shorter|longer|more time|less time|extend|shorten|reduce|swap|plus court|plus long|plus de temps|moins de temps)\b/i.test(trimmed)) {
+      /\b(?:activity|activities|task|block|session|one|activit[ée]s?|t[âa]che|bloc)\b/i.test(folded) &&
+      /\b(?:shorter|longer|more time|less time|extend|shorten|reduce|swap|plus court|plus long|plus de temps|moins de temps)\b/i.test(folded)) {
     return base('update_plan', true, { query: trimmed }, language, 0.8, 'Relative edit to the plan just discussed.');
   }
-  if (P.planRetrieve.test(trimmed) && !P.planGenerate.test(trimmed)) {
+  // "What's my plan for tomorrow?" asks to see the plan. Only a verb of making asks for a new one.
+  if (P.planRetrieve.test(folded) && !/\b(?:make|create|generate|build|give me|draw up|prepare|organi[sz]e|arrange|structure|fais|cree|genere|planifie|organise)\b/i.test(folded)) {
     return base('retrieve_plan', true, { ...dateEntity(trimmed, now) }, language, 0.8, 'Request to see a saved plan.');
   }
-  if (P.planUpdate.test(trimmed) && !/\b(?:make|create|generate|build|fais|cr[ée]e|g[ée]n[èe]re)\b/i.test(trimmed)) {
+  if (P.planUpdate.test(folded) && !/\b(?:make|create|generate|build|fais|cr[ée]e|g[ée]n[èe]re)\b/i.test(folded)) {
     return base('update_plan', true, { ...dateEntity(trimmed, now), query: trimmed }, language, 0.7, 'Request to change a saved plan.');
   }
-  if (P.planGenerate.test(trimmed) && !isCapabilityQuestion) {
+  if (P.planGenerate.test(folded) && !isCapabilityQuestion) {
     const when = dateEntity(trimmed, now);
     const date = when.date || now.date;
-    const tasks = planTasks(trimmed, date);
+    const body = planBody(trimmed);
+    let tasks = planTasks(body, date);
+    // Without a list of work, the request itself ("plan my revision for tomorrow") is not a task.
+    if (body === trimmed) tasks = tasks.filter(task => !P.planGenerate.test(foldAccents(task.title)));
     const result = base('generate_plan', true, { ...when, tasks: tasks.length ? tasks : undefined, ...availability(trimmed) }, language, 0.88, 'Explicit request to organise a schedule.');
     result.complexity = tasks.length >= 5 ? 'complex' : tasks.length >= 2 ? 'moderate' : 'simple';
     return result;
   }
 
+  // --- A bare time or date right after Xena handled a reminder or event -------------------
+  // "It's called Majestical Night" -> registered for Friday -> "At 8 PM": a detail of that event.
+  if (handledInPreviousTurn(state) && isBareWhenExpression(trimmed)) {
+    const entities: IntentEntities = { ...dateEntity(trimmed, now), ...timeEntity(trimmed), targetReference: 'last' };
+    if (entities.date || entities.time || entities.ambiguousHour !== undefined) {
+      return base(state.last_kind === 'reminder' ? 'update_reminder' : 'update_event', true, entities, language, 0.8, 'A bare time or date right after the record was handled.');
+    }
+  }
+
   // --- Correction of the record just handled -------------------------------------------
-  if (P.correction.test(trimmed) && state.last_kind && (state.last_kind === 'reminder' || state.last_kind === 'event')) {
+  if (P.correction.test(folded) && state.last_kind && (state.last_kind === 'reminder' || state.last_kind === 'event')) {
     const entities: IntentEntities = { ...dateEntity(trimmed, now), ...timeEntity(trimmed), targetReference: 'last' };
     if (entities.date || entities.time || entities.ambiguousHour !== undefined) {
       return base(state.last_kind === 'reminder' ? 'update_reminder' : 'update_event', true, entities, language, 0.8, 'Correction of the item just handled.');
@@ -567,21 +888,17 @@ export function heuristicClassify(text: string, state: ConversationState, now: Z
   }
 
   // --- Mention without a request: a candidate Xena may OFFER, never execute --------------
-  const vaultMention = trimmed.match(P.vaultMention);
+  const vaultMention = matchFolded(P.vaultMention, trimmed);
   if (vaultMention && !isQuestion) {
     const content = (vaultMention[1] || vaultMention[2] || '').replace(/[.!\s]+$/, '').trim();
     if (content.length >= 6) {
       return base('vault_save', false, { content }, language, 0.6, 'The student said they need to remember something but did not ask Xena to save it.');
     }
   }
-  if (P.eventMention.test(trimmed) && !isQuestion) {
-    const params = extractEventParams(trimmed, undefined, now.wallClock);
-    const entities: IntentEntities = {};
-    if (params.isTitleValid && isPlausibleTitle(params.title)) entities.title = params.title.trim();
-    if (params.isDateExplicit && params.date && params.date !== 'Not specified') entities.date = params.date;
-    if (params.isTimeExplicit && isClockTime(params.time)) entities.time = params.time.slice(0, 5);
-    if (entities.date) {
-      return base('create_event', false, entities, language, 0.6, 'The student mentioned an event but did not ask to register it.');
+  if (P.eventMention.test(folded) && !isQuestion) {
+    const { title, date, time } = eventEntities(trimmed, now);
+    if (date) {
+      return base('create_event', false, { title, date, time }, language, 0.6, 'The student mentioned an event but did not ask to register it.');
     }
   }
 

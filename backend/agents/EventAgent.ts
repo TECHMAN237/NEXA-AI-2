@@ -46,6 +46,16 @@ async function create(input: AgentInput): Promise<AgentResult> {
   }
   if (!entities.date) missing.push('date');
 
+  // "February 30th" is not a day: say so, rather than ask for the date as if none was given.
+  if (!entities.date && entities.unresolvedDate && isPlausibleTitle(entities.title)) {
+    const written = entities.unresolvedDate;
+    return clarification(AGENT, input, {
+      entities: { ...entities, unresolvedDate: undefined }, missing: ['date'],
+      question: L(lang, `"${written}" isn't a date on the calendar. What date is "${entities.title}" on?`,
+        `« ${written} » n'existe pas dans le calendrier. À quelle date a lieu « ${entities.title} » ?`)
+    });
+  }
+
   if (missing.length > 0) {
     const question = missing.length === 2
       ? L(lang, 'What is the event called, and what date is it on?', 'Comment s\'appelle l\'événement, et à quelle date a-t-il lieu ?')

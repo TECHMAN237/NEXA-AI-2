@@ -4,6 +4,7 @@ import type {
   ConversationState, FocusEntity, IntentName, IntentResult, PendingAction, TopicThread
 } from '../orchestration/types.js';
 import { relevanceScore, tokenize } from './relevance.js';
+import { foldAccents, matchFolded } from '../utils/textFold.js';
 
 /**
  * Topic Tracker — Layer B of the context model (active conversation context).
@@ -48,12 +49,13 @@ export interface TopicSignal {
 /** Deterministic reading of explicit topic markers in the student's message. */
 export function detectTopicSignal(text: string): TopicSignal | null {
   const trimmed = text.trim();
-  const back = trimmed.match(RETURN_PHRASE);
+  // Matched on accent-folded text (see utils/textFold.ts); the topic words keep their accents.
+  const back = matchFolded(RETURN_PHRASE, trimmed);
   if (back) {
     const target = (back[1] || '').replace(/^(?:my|the|our|mon|ma|mes|le|la|les|l')\s*/i, '').replace(/[.?!]+$/, '').trim();
     return { shift: 'return', target: target || undefined };
   }
-  if (NEW_TOPIC_PHRASE.test(trimmed)) return { shift: 'new' };
+  if (NEW_TOPIC_PHRASE.test(foldAccents(trimmed))) return { shift: 'new' };
   return null;
 }
 

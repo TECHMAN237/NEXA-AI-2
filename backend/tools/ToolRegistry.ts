@@ -161,7 +161,9 @@ export class ToolRegistry {
     }
 
     try {
-      const output = await tool.handler(parsed.data, ctx);
+      // One tool call = one write to the store, however many collections it touches (the
+      // record, its notification schedule, the activity log). A failed write throws here.
+      const output = await dbService.batch(() => tool.handler(parsed.data, ctx));
       const checked = tool.outputSchema.safeParse(output.data);
       if (!checked.success) {
         console.error(`[TOOL_OUTPUT_SCHEMA] ${name} produced output outside its declared schema:`,

@@ -118,7 +118,8 @@ export function extractExplicitDateFromText(queryText: string | undefined | null
   }
 
   // 3. Day + Month Name (+ optional Year): e.g. "31 December", "31st of December", "on the 8th of August 2027"
-  const dayFirstRegex = new RegExp(`\\b(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthNamesPattern})\\.?(?:\\s*,?\\s*(\\d{4}))?\\b`, 'i');
+  // Also French: "le 12 décembre", "1er janvier 2027".
+  const dayFirstRegex = new RegExp(`\\b(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th|er)?\\s+(?:of\\s+)?(${monthNamesPattern})\\.?(?:\\s*,?\\s*(\\d{4}))?(?![\\p{L}])`, 'iu');
   const dFirst = raw.match(dayFirstRegex);
   if (dFirst) {
     const day = parseInt(dFirst[1], 10);
@@ -162,7 +163,7 @@ export function extractExplicitDateFromText(queryText: string | undefined | null
   }
 
   // 5. Relative offsets: "the day after tomorrow", "tomorrow", "today", "tonight", "in X days"
-  if (lower.includes('the day after tomorrow') || lower.includes('day after tomorrow') || lower.includes('après-demain')) {
+  if (lower.includes('the day after tomorrow') || lower.includes('day after tomorrow') || /apr[èe]s[- ]demain/.test(lower)) {
     const d = new Date(today);
     d.setDate(d.getDate() + 2);
     return { date: formatLocalIsoDate(d), isExplicit: true, matchedText: 'the day after tomorrow' };
@@ -174,8 +175,20 @@ export function extractExplicitDateFromText(queryText: string | undefined | null
     return { date: formatLocalIsoDate(d), isExplicit: true, matchedText: 'tomorrow' };
   }
 
-  if (/\b(today|tonight|aujourd'hui)\b/i.test(lower)) {
+  if (/\b(today|tonight|aujourd'hui|ce soir|cette nuit|ce matin|cet apr[èe]s[- ]midi)\b/i.test(lower)) {
     return { date: formatLocalIsoDate(today), isExplicit: true, matchedText: 'today' };
+  }
+
+  // French: "dans 3 jours", "dans deux jours"
+  const FRENCH_NUMBERS: Record<string, number> = { un: 1, deux: 2, trois: 3, quatre: 4, cinq: 5, six: 6, sept: 7, huit: 8, neuf: 9, dix: 10 };
+  const dansJours = lower.match(/\bdans\s+(\d+|un|deux|trois|quatre|cinq|six|sept|huit|neuf|dix)\s+jours?\b/i);
+  if (dansJours) {
+    const offset = FRENCH_NUMBERS[dansJours[1]] || parseInt(dansJours[1], 10);
+    if (!isNaN(offset) && offset > 0) {
+      const d = new Date(today);
+      d.setDate(d.getDate() + offset);
+      return { date: formatLocalIsoDate(d), isExplicit: true, matchedText: dansJours[0] };
+    }
   }
 
   const inDaysMatch = lower.match(/\bin\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+days?\b/i);
@@ -190,11 +203,14 @@ export function extractExplicitDateFromText(queryText: string | undefined | null
   }
 
   // 6. Day of week handling: "next friday", "this friday", "on friday", "friday"
+  //    French: "vendredi", "ce vendredi", "vendredi prochain", "le samedi"
   const daysOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const joursDeLaSemaine = ['dimanche', 'lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi'];
   for (let i = 0; i < daysOfWeek.length; i++) {
     const dayName = daysOfWeek[i];
     const dayRegex = new RegExp(`\\b(?:(next|this|on|every)\\s+)?(${dayName})\\b`, 'i');
-    const dayMatch = lower.match(dayRegex);
+    const jourRegex = new RegExp(`\\b(?:(ce|le|chaque)\\s+)?(${joursDeLaSemaine[i]})(?:\\s+prochain)?\\b`, 'i');
+    const dayMatch = lower.match(dayRegex) || lower.match(jourRegex);
     if (dayMatch) {
       const currentDay = today.getDay();
       let daysUntilTarget = i - currentDay;
@@ -207,13 +223,13 @@ export function extractExplicitDateFromText(queryText: string | undefined | null
     }
   }
 
-  if (/\bnext\s+week\b/i.test(lower)) {
+  if (/\bnext\s+week\b|\bla\s+semaine\s+prochaine\b/i.test(lower)) {
     const d = new Date(today);
     d.setDate(d.getDate() + 7);
     return { date: formatLocalIsoDate(d), isExplicit: true, matchedText: 'next week' };
   }
 
-  if (/\bnext\s+month\b/i.test(lower)) {
+  if (/\bnext\s+month\b|\ble\s+mois\s+prochain\b/i.test(lower)) {
     const d = new Date(today);
     d.setMonth(d.getMonth() + 1);
     return { date: formatLocalIsoDate(d), isExplicit: true, matchedText: 'next month' };

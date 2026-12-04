@@ -11,7 +11,7 @@ import { retrieveHistoricalContext } from '../memory/HistoricalRetrieval.js';
 import { buildXenaSystemPrompt } from '../server/XenaIdentity.js';
 import { generateConversationalResponse, isSimpleGreeting } from '../server/gemini.js';
 import { PersonalContextEngine } from '../services/PersonalContextEngine.js';
-import { claimsCompletedAction, honestyCorrection } from './truthGuard.js';
+import { claimsCompletedAction, honestyCorrection, stripCompletedActionClaims } from './truthGuard.js';
 import { templateLang } from './language.js';
 
 /**
@@ -112,9 +112,11 @@ export class ConversationAgent {
       orchestrationRules(ctx)
     ];
 
-    // Layer B — active conversation context.
+    // Layer B — active conversation context. Topic labels, notes and focus values are words
+    // the student wrote earlier (or titles of their records): like every other stored text,
+    // they go inside a delimited block and are never part of the instructions themselves.
     const threads = topicTracker.describe(ctx.state);
-    if (threads.length) parts.push(`WHERE THE CONVERSATION STANDS\n${threads.join('\n')}`);
+    if (threads.length) parts.push(`WHERE THE CONVERSATION STANDS\n${wrapUntrusted('conversation_state', threads.join('\n'))}`);
 
     const tone = detectTone(request.text);
     if (tone) parts.push(`The student's message suggests they may be ${tone}. Let that inform your tone; do not mention it.`);
@@ -123,11 +125,13 @@ export class ConversationAgent {
       const notes = request.resumedTopic.notes.length
         ? `\nWhat they said about it before:\n${request.resumedTopic.notes.map(n => `- ${n}`).join('\n')}`
         : '';
-      parts.push(`The student is coming back to an earlier topic: "${request.resumedTopic.label}".${notes}\nPick it up from where it was left. Do not ask them to repeat what they already told you.`);
+      parts.push('The student is returning to a topic discussed earlier, described in the block below. Pick it up from where it was left. Do not ask them to repeat what they already told you.\n' +
+        wrapUntrusted('conversation_state', `The student is coming back to an earlier topic: "${request.resumedTopic.label}".${notes}`));
     }
 
     if (request.offer) {
-      parts.push(`NOTE FOR THIS REPLY: the student mentioned something that could be saved (${request.offer.description}) but did not ask you to save it. Nothing has been saved. Respond naturally to what they said, then ask whether they would like you to do it.`);
+      parts.push('NOTE FOR THIS REPLY: the student mentioned something that could be saved (described in the block below) but did not ask you to save it. Nothing has been saved. Respond naturally to what they said, then ask whether they would like you to do it.\n' +
+        wrapUntrusted('conversation_state', request.offer.description));
     }
 
     // Layer C — rolling summary of what fell out of the window.
@@ -176,11 +180,21 @@ export class ConversationAgent {
 
       let text = result.text.trim();
       if (claimsCompletedAction(text)) {
-        // Nothing was written this turn, so any such claim is false: correct it in the same reply.
-        const correction = honestyCorrection(request.intent.language);
-        request.trace.note('truth_guard:conversation_claim_corrected');
-        request.onChunk?.(`\n\n${correction}`);
-        text = `${text}\n\n${correction}`;
+        // Nothing was written this turn, so any such claim is false.
+        if (request.onChunk) {
+          // Already streamed to the student: it cannot be unsaid, so it is corrected at once.
+          const correction = honestyCorrection(request.intent.language);
+          request.trace.note('truth_guard:conversation_claim_corrected');
+          request.onChunk(`\n\n${correction}`);
+          text = `${text}\n\n${correction}`;
+        } else {
+          // Not shown yet: the false sentence is removed and never reaches the student.
+          const kept = stripCompletedActionClaims(text);
+          request.trace.note('truth_guard:conversation_claim_removed');
+          text = kept && !claimsCompletedAction(kept)
+            ? `${kept}\n\n${honestyCorrection(request.intent.language)}`
+            : honestyCorrection(request.intent.language, true);
+        }
       }
       return { text, usedModel: true, degraded: false, task };
     } catch (err) {

@@ -6,6 +6,7 @@ import type { Plan } from '../types/index.js';
 import type { RequestTrace } from '../observability/RequestTrace.js';
 import { UNTRUSTED_DATA_RULE, wrapUntrusted } from '../memory/ContextManager.js';
 import { isClockTime } from '../utils/timezone.js';
+import { foldAccents } from '../utils/textFold.js';
 import { availability, planTasks } from './intentHeuristics.js';
 import { formatDateLabel } from './language.js';
 import { AgentInput, L, clarification, failure, legacyResult } from './shared.js';
@@ -49,7 +50,8 @@ Rules:
 - Write titles and the rationale in the student's language.
 ${UNTRUSTED_DATA_RULE}`;
 
-const STUDY_WORDS = /\b(study|studying|revis|exam|exams|subject|subjects|course|courses|weak|[ée]tud|r[ée]vis|examen|mati[èe]re|cours)\b/i;
+// Stems, so "revision", "révisions" and "studying" all count (a trailing \b after a stem never matched them).
+const STUDY_WORDS = /\b(?:stud(?:y|ies|ying)|revis\w*|exams?|subjects?|courses?|weak\w*|[ée]tud\w*|r[ée]vis\w*|examens?|mati[èe]res?|cours)\b/i;
 const REMINDER_WORDS = /\b(remind me|with reminders|and remind|add reminders|set reminders|rappelle[- ]moi|avec (?:des )?rappels)\b/i;
 const REMOVE_WORDS = /\b(remove|delete|drop|cancel|take out|skip|supprime|enl[èe]ve|retire|annule)\b/i;
 const EXPLAIN_WORDS = /\b(?:why|explain|how come|reason(?:s|ing)?|justify|pourquoi|explique[rz]?|raison)\b/i;
@@ -194,7 +196,7 @@ export class PlanningAgent {
 
     let studyData: any | null = null;
     let derived = false;
-    if (tasks.length === 0 && STUDY_WORDS.test(input.text)) {
+    if (tasks.length === 0 && STUDY_WORDS.test(foldAccents(input.text))) {
       const fromStudy = await this.deriveFromStudyData(input);
       if (fromStudy) {
         tasks = fromStudy.tasks;
@@ -217,7 +219,7 @@ export class PlanningAgent {
     let rationale = '';
     const needsReasoning = complexity === 'complex' || derived || tasks.length >= 6;
     if (needsReasoning) {
-      if (!studyData && STUDY_WORDS.test(input.text)) {
+      if (!studyData && STUDY_WORDS.test(foldAccents(input.text))) {
         const tracking = await input.tools.execute('get_study_tracking_data', {}, input.toolCtx);
         if (tracking.ok && tracking.data.has_data) studyData = tracking.data;
       }

@@ -2,6 +2,7 @@ import { dbService } from '../server/db.js';
 import type { AgentResult } from '../orchestration/types.js';
 import type { MemoryVaultItem } from '../types/index.js';
 import { extractVaultContent } from '../server/contextualNormalizer.js';
+import { isPlaceholderContent } from './intentHeuristics.js';
 import {
   AgentInput, Candidate, L, clarification, failure, legacyResult, optionList, resolveTarget, toOptions
 } from './shared.js';
@@ -27,9 +28,14 @@ async function save(input: AgentInput): Promise<AgentResult> {
   let content = input.action.entities.content;
   if (!content && !input.pending) {
     // No model extraction available: fall back to the deterministic cleaner.
-    const extracted = extractVaultContent(input.text).content.trim();
-    if (extracted && !/^(?:this|that|it|ceci|cela|ça)$/i.test(extracted) && extracted.length < input.text.length) content = extracted;
+    const extracted = extractVaultContent(input.text).content.trim()
+      .replace(/\s*(?:in|to|into)\s+(?:my\s+|the\s+)?vault\s*[.!]?$/i, '')
+      .replace(/\s*dans\s+(?:mon|le)\s+(?:coffre|vault)\s*[.!]?$/i, '')
+      .trim();
+    // "Save something in my vault" gives nothing to keep: ask, never store the word "something".
+    if (extracted && !isPlaceholderContent(extracted) && extracted.length < input.text.length) content = extracted;
   }
+  if (content && isPlaceholderContent(content)) content = undefined;
   if (!content || content.length < 2) {
     const question = L(lang, 'What would you like me to keep in your Vault?', 'Que veux-tu que je garde dans ton coffre ?');
     return clarification(AGENT, input, {
